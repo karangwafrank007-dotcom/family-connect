@@ -1,0 +1,97 @@
+rules_version = '2';
+
+// Umuryango Connect — Firestore Security Rules
+// Paste this into Firebase Console -> Firestore Database -> Rules -> Publish.
+//
+// IMPORTANT:
+// 1. In Firebase Console -> Authentication -> Sign-in method, enable "Anonymous".
+// 2. All chat messages, reply previews, voice notes, member names, and GPS coordinates
+//    are encrypted client-side with AES-256-GCM derived from your Family Secret Code
+//    before being written here.
+// 3. The family root document ID is a SHA-256 hash derived from your secret code
+//    (fam_<24 hex chars>), so nobody can enumerate or list families.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidFamilyId(familyId) {
+      return familyId.matches('^fam_[0-9a-f]{24}$');
+    }
+
+    function isEncryptedBlob(val) {
+      return val is map
+        && val.v == 1
+        && val.iv is string
+        && val.ct is string;
+    }
+
+    // Disallow listing families; only allow direct access to the hashed familyId
+    match /families/{familyId} {
+      allow get: if isSignedIn() && isValidFamilyId(familyId);
+      allow list: if false;
+      allow create, update: if isSignedIn()
+        && isValidFamilyId(familyId)
+        && request.resource.data.updatedAt is number
+        && isEncryptedBlob(request.resource.data.sentinelEnc);
+
+      // Family members & encrypted GPS safety locations
+      match /members/{memberId} {
+        allow read: if isSignedIn() && isValidFamilyId(familyId);
+        allow create, update: if isSignedIn()
+          && isValidFamilyId(familyId)
+          && (!('nameEnc' in request.resource.data) || isEncryptedBlob(request.resource.data.nameEnc))
+          && (!('locationEnc' in request.resource.data) || request.resource.data.locationEnc == null || isEncryptedBlob(request.resource.data.locationEnc));
+        allow delete: if false;
+      }
+
+      // Chat rooms (public, 1-on-1 DMs, custom sub-groups)
+      match /rooms/{roomId} {
+        allow read: if isSignedIn() && isValidFamilyId(familyId);
+        allow create, update: if isSignedIn()
+          && isValidFamilyId(familyId)
+          && (!('metaEnc' in request.resource.data) || isEncryptedBlob(request.resource.data.metaEnc))
+          && (!('lastMessageEnc' in request.resource.data) || isEncryptedBlob(request.resource.data.lastMessageEnc));
+        allow delete: if false;
+
+        // Encrypted messages (text, reply-to, voice notes, reactions)
+        match /messages/{messageId} {
+          allow read: if isSignedIn() && isValidFamilyId(familyId);
+          allow create: if isSignedIn()
+            && isValidFamilyId(familyId)
+            && request.resource.data.senderId is string
+            && request.resource.data.type in ['text', 'voice']
+            && isEncryptedBlob(request.resource.data.payloadEnc)
+            && request.resource.data.createdAt is number;
+          // Updates allowed only for emoji reactions
+          allow update: if isSignedIn()
+            && isValidFamilyId(familyId)
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reactions']);
+          allow delete: if false;
+        }
+      }
+
+      // WebRTC 1-on-1 call signaling
+      match /calls/{callId} {
+        allow read, create, update: if isSignedIn() && isValidFamilyId(familyId);
+        allow delete: if isSignedIn() && isValidFamilyId(familyId);
+
+        match /offerCandidates/{candId} {
+          allow read, create: if isSignedIn() && isValidFamilyId(familyId);
+        }
+
+        match /answerCandidates/{candId} {
+          allow read, create: if isSignedIn() && isValidFamilyId(familyId);
+        }
+      }
+    }
+  }
+}

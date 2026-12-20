@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="55%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#065f46"/>
+    </linearGradient>
+    <linearGradient id="glow" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="116" fill="url(#bg)"/>
+  <circle cx="170" cy="140" r="220" fill="url(#glow)"/>
+  <!-- Family Home + Heart/Shield emblem -->
+  <path d="M256 108 L112 222 L148 222 L148 370 C148 386 160 398 176 398 L336 398 C352 398 364 386 364 370 L364 222 L400 222 Z" fill="#ffffff" fill-opacity="0.96"/>
+  <!-- Heart inside home -->
+  <path d="M256 336 C256 336 196 296 196 254 C196 232 214 216 234 216 C246 216 252 223 256 231 C260 223 266 216 278 216 C298 216 316 232 316 254 C316 296 256 336 256 336 Z" fill="#059669"/>
+  <!-- Orbiting dots representing Rwanda & Texas connected -->
+  <circle cx="122" cy="138" r="14" fill="#fbbf24"/>
+  <circle cx="390" cy="138" r="14" fill="#38bdf8"/>
+</svg>
