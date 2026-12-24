@@ -3,8 +3,18 @@ import { EncryptedBlob } from '../types';
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+export function normalizeSpaceName(name: string): string {
+  return name.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
 export function normalizeSecretCode(code: string): string {
   return code.trim().toUpperCase().replace(/\s+/g, '');
+}
+
+function buildSpaceMaterial(spaceName: string, spacePassword: string): string {
+  const normName = normalizeSpaceName(spaceName);
+  const normPass = normalizeSecretCode(spacePassword);
+  return `${normName}::${normPass}`;
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -35,40 +45,40 @@ async function sha256Hex(input: string): Promise<string> {
 }
 
 /**
- * Deterministic family room ID in Firestore derived from the secret code.
- * Outsiders without the secret code cannot guess the path or decrypt any field.
+ * Deterministic isolated Space ID in Firestore derived from SpaceName + SpacePassword.
+ * Outsiders without both values cannot guess the path or decrypt any field.
  */
-export async function deriveFamilyId(secretCode: string): Promise<string> {
-  const norm = normalizeSecretCode(secretCode);
-  const hex = await sha256Hex(`umuryango-family-id-v1:${norm}`);
+export async function deriveFamilyId(spaceName: string, spacePassword: string): Promise<string> {
+  const mat = buildSpaceMaterial(spaceName, spacePassword);
+  const hex = await sha256Hex(`umuryango-space-id-v2:${mat}`);
   return `fam_${hex.slice(0, 24)}`;
 }
 
 /**
- * Deterministic private Jitsi Meet room name derived from the secret code.
+ * Deterministic private Jitsi Meet room name derived from SpaceName + SpacePassword.
  */
-export async function deriveJitsiRoomId(secretCode: string): Promise<string> {
-  const norm = normalizeSecretCode(secretCode);
-  const hex = await sha256Hex(`umuryango-jitsi-v1:${norm}`);
-  return `UmuryangoConnect-${hex.slice(0, 16)}`;
+export async function deriveJitsiRoomId(spaceName: string, spacePassword: string): Promise<string> {
+  const mat = buildSpaceMaterial(spaceName, spacePassword);
+  const hex = await sha256Hex(`umuryango-space-jitsi-v2:${mat}`);
+  return `UmuryangoSpace-${hex.slice(0, 16)}`;
 }
 
 const keyCache = new Map<string, CryptoKey>();
 
 /**
- * Derives a 256-bit AES-GCM CryptoKey from the Family Secret Code using PBKDF2-SHA256.
+ * Derives a 256-bit AES-GCM CryptoKey from SpaceName + SpacePassword using PBKDF2-SHA256.
  */
-export async function deriveAesKey(secretCode: string): Promise<CryptoKey> {
-  const norm = normalizeSecretCode(secretCode);
-  const cached = keyCache.get(norm);
+export async function deriveAesKey(spaceName: string, spacePassword: string): Promise<CryptoKey> {
+  const mat = buildSpaceMaterial(spaceName, spacePassword);
+  const cached = keyCache.get(mat);
   if (cached) return cached;
 
-  const saltHex = await sha256Hex(`umuryango-aes-salt-v1:${norm}`);
+  const saltHex = await sha256Hex(`umuryango-space-salt-v2:${mat}`);
   const saltBytes = encoder.encode(saltHex.slice(0, 32));
 
   const baseKey = await crypto.subtle.importKey(
     'raw',
-    encoder.encode(norm),
+    encoder.encode(mat),
     'PBKDF2',
     false,
     ['deriveKey']
@@ -87,7 +97,7 @@ export async function deriveAesKey(secretCode: string): Promise<CryptoKey> {
     ['encrypt', 'decrypt']
   );
 
-  keyCache.set(norm, aesKey);
+  keyCache.set(mat, aesKey);
   return aesKey;
 }
 
@@ -130,4 +140,61 @@ export function isEncryptedBlob(val: unknown): val is EncryptedBlob {
   if (!val || typeof val !== 'object') return false;
   const o = val as Record<string, unknown>;
   return o.v === 1 && typeof o.iv === 'string' && typeof o.ct === 'string';
+}
+
+const PUBLIC_FALLBACK_URL = 'https://karangwafrank007-dotcom.github.io/family-connect/';
+
+/**
+ * Generates a 1-click Magic Invite Link (?space=...&pass=...) that auto-fills
+ * the Space Name & Password on any phone or browser.
+ */
+export function buildMagicInviteLink(spaceName: string, spacePassword: string): string {
+  const isNativeOrLocalhostFile =
+    typeof window === 'undefined' ||
+    window.location.protocol === 'capacitor:' ||
+    window.location.protocol === 'file:' ||
+    (window.location.hostname === 'localhost' && !window.location.port);
+
+  const base = isNativeOrLocalhostFile
+    ? PUBLIC_FALLBACK_URL
+    : `${window.location.origin}${window.location.pathname}`;
+
+  const params = new URLSearchParams({
+    space: spaceName.trim(),
+    pass: spacePassword.trim(),
+  });
+  return `${base}?${params.toString()}`;
+}
+
+export function parseMagicInviteParams(): { space?: string; pass?: string } {
+  if (typeof window === 'undefined') return {};
+  try {
+    const qs = new URLSearchParams(window.location.search);
+    const space = qs.get('space')?.trim() || undefined;
+    const pass = qs.get('pass')?.trim() || undefined;
+    if (space || pass) return { space, pass };
+
+    // Also support hash-based query params just in case
+    if (window.location.hash.includes('?')) {
+      const hashQs = new URLSearchParams(window.location.hash.split('?')[1]);
+      return {
+        space: hashQs.get('space')?.trim() || undefined,
+        pass: hashQs.get('pass')?.trim() || undefined,
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return {};
+}
+
+export function clearMagicInviteParams(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (window.location.search) {
+      window.history.replaceState({}, document.title, window.location.pathname + window.location.hash);
+    }
+  } catch {
+    // ignore
+  }
 }

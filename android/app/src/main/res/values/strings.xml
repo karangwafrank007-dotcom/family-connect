@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Umuryango Connect</string>
+    <string name="title_activity_main">Umuryango Connect</string>
+    <string name="package_name">com.umuryango.familyconnect</string>
+    <string name="custom_url_scheme">com.umuryango.familyconnect</string>
+</resources>

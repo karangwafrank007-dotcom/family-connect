@@ -5,20 +5,29 @@ import {
   Sun,
   MapPin,
   ShieldCheck,
+  Shield,
   RefreshCw,
   LogOut,
   Download,
   Smartphone,
   Check,
   FlaskConical,
+  Layers,
+  Link2,
 } from 'lucide-react';
-import { Language, LocalSession, ThemeMode } from '../types';
-import { t } from '../lib/i18n';
+import { Language, SavedSpace, ThemeMode } from '../types';
+import { LANGUAGES, t } from '../lib/i18n';
 import { AVATAR_PALETTES, FAMILY_HUBS } from '../lib/avatars';
+import { buildMagicInviteLink } from '../lib/crypto';
 import { Avatar } from './Avatar';
 
 interface SettingsTabProps {
-  session: LocalSession;
+  space: SavedSpace;
+  lang: Language;
+  theme: ThemeMode;
+  spacesCount: number;
+  isAdmin: boolean;
+  pendingCount: number;
   locationStatus: 'granted' | 'denied' | 'pending';
   refreshingLocation: boolean;
   canInstallPwa: boolean;
@@ -27,12 +36,20 @@ interface SettingsTabProps {
   onThemeChange: (theme: ThemeMode) => void;
   onUpdateProfile: (patch: { name: string; avatarColor: string; roleLabel: string }) => Promise<void> | void;
   onRefreshLocation: () => void;
+  onOpenSwitcher: () => void;
+  onOpenAdmin: () => void;
   onToggleDemo: () => void;
-  onSignOut: () => void;
+  onLeaveSpace: () => void;
+  onSignOutAll: () => void;
 }
 
 export const SettingsTab: React.FC<SettingsTabProps> = ({
-  session,
+  space,
+  lang,
+  theme,
+  spacesCount,
+  isAdmin,
+  pendingCount,
   locationStatus,
   refreshingLocation,
   canInstallPwa,
@@ -41,14 +58,18 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   onThemeChange,
   onUpdateProfile,
   onRefreshLocation,
+  onOpenSwitcher,
+  onOpenAdmin,
   onToggleDemo,
-  onSignOut,
+  onLeaveSpace,
+  onSignOutAll,
 }) => {
-  const tr = t(session.language);
-  const [name, setName] = useState(session.name);
-  const [color, setColor] = useState(session.avatarColor);
-  const [roleLabel, setRoleLabel] = useState(session.roleLabel);
+  const tr = t(lang);
+  const [name, setName] = useState(space.name);
+  const [color, setColor] = useState(space.avatarColor);
+  const [roleLabel, setRoleLabel] = useState(space.roleLabel);
   const [saved, setSaved] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -58,11 +79,71 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
     setTimeout(() => setSaved(false), 2000);
   };
 
+  const handleCopyMagic = async () => {
+    const link = buildMagicInviteLink(space.spaceName, space.spacePassword);
+    try {
+      await navigator.clipboard.writeText(link);
+      setCopiedLink(true);
+      setTimeout(() => setCopiedLink(false), 2200);
+    } catch {
+      window.prompt(tr.copyMagicLink, link);
+    }
+  };
+
   return (
     <div className="h-full overflow-y-auto custom-scroll bg-slate-50 dark:bg-slate-950 p-4 space-y-4 pb-24 safe-top">
       <h1 className="text-2xl font-extrabold text-slate-900 dark:text-white tracking-tight px-1">
         {tr.settingsTitle}
       </h1>
+
+      {/* Active Space & Switcher / Admin Card */}
+      <div className="rounded-3xl bg-white dark:bg-slate-900 p-5 border border-slate-200/70 dark:border-slate-800 shadow-sm space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="min-w-0">
+            <div className="text-[11px] font-bold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
+              {tr.yourSpaces} ({spacesCount})
+            </div>
+            <div className="font-extrabold text-lg text-slate-900 dark:text-white truncate">
+              {space.spaceName}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenSwitcher}
+            className="px-3 py-2 rounded-2xl bg-slate-100 dark:bg-slate-800 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 text-xs font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5 shrink-0"
+          >
+            <Layers className="w-4 h-4 text-emerald-500" />
+            {tr.switchSpace}
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          <button
+            type="button"
+            onClick={handleCopyMagic}
+            className="py-2.5 px-3 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200/60 dark:border-emerald-800/60 text-xs font-bold flex items-center justify-center gap-1.5"
+          >
+            {copiedLink ? <Check className="w-4 h-4" /> : <Link2 className="w-4 h-4" />}
+            {copiedLink ? tr.magicLinkCopied : tr.copyMagicLink}
+          </button>
+
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={onOpenAdmin}
+              className="py-2.5 px-3 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center justify-center gap-1.5 relative"
+            >
+              <Shield className="w-4 h-4" />
+              <span>{tr.adminControlsTitle}</span>
+              {pendingCount > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full bg-amber-400 text-slate-950 text-[10px] font-black">
+                  {pendingCount}
+                </span>
+              )}
+            </button>
+          )}
+        </div>
+      </div>
 
       {/* Profile Editor Card */}
       <form
@@ -70,11 +151,11 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         className="rounded-3xl bg-white dark:bg-slate-900 p-5 border border-slate-200/70 dark:border-slate-800 shadow-sm space-y-4"
       >
         <div className="flex items-center gap-3.5">
-          <Avatar name={name || session.name} color={color} emoji={session.avatarEmoji} size="lg" online showStatus />
+          <Avatar name={name || space.name} color={color} emoji={space.avatarEmoji} size="lg" online showStatus />
           <div className="min-w-0 flex-1">
             <div className="font-bold text-slate-900 dark:text-white">{tr.editProfile}</div>
             <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
-              {session.roleLabel || 'Umuryango Member'}
+              {space.roleLabel || space.spaceName}
             </div>
           </div>
         </div>
@@ -129,42 +210,36 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         </button>
       </form>
 
-      {/* Language & Theme */}
+      {/* 6-Language & Theme Card */}
       <div className="rounded-3xl bg-white dark:bg-slate-900 p-5 border border-slate-200/70 dark:border-slate-800 shadow-sm space-y-4">
         <div>
           <div className="flex items-center gap-2 font-bold text-sm text-slate-900 dark:text-white mb-2.5">
             <Globe className="w-4 h-4 text-emerald-500" />
             {tr.languageSetting}
           </div>
-          <div className="grid grid-cols-2 gap-2">
-            <button
-              type="button"
-              onClick={() => onLanguageChange('rw')}
-              className={`py-2.5 px-3 rounded-2xl text-sm font-bold border-2 transition ${
-                session.language === 'rw'
-                  ? 'border-emerald-500 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
-                  : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
-              }`}
-            >
-              🇷🇼 Kinyarwanda
-            </button>
-            <button
-              type="button"
-              onClick={() => onLanguageChange('en')}
-              className={`py-2.5 px-3 rounded-2xl text-sm font-bold border-2 transition ${
-                session.language === 'en'
-                  ? 'border-emerald-500 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
-                  : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
-              }`}
-            >
-              🇺🇸 English
-            </button>
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+            {LANGUAGES.map((item) => (
+              <button
+                key={item.code}
+                type="button"
+                dir={item.dir}
+                onClick={() => onLanguageChange(item.code)}
+                className={`py-2.5 px-3 rounded-2xl text-xs font-bold border-2 transition flex items-center justify-center gap-1.5 ${
+                  lang === item.code
+                    ? 'border-emerald-500 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
+                    : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                <span className="text-base leading-none">{item.flag}</span>
+                <span>{item.nativeName}</span>
+              </button>
+            ))}
           </div>
         </div>
 
         <div className="pt-3 border-t border-slate-100 dark:border-slate-800">
           <div className="flex items-center gap-2 font-bold text-sm text-slate-900 dark:text-white mb-2.5">
-            {session.theme === 'dark' ? (
+            {theme === 'dark' ? (
               <Moon className="w-4 h-4 text-indigo-400" />
             ) : (
               <Sun className="w-4 h-4 text-amber-500" />
@@ -176,7 +251,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               type="button"
               onClick={() => onThemeChange('light')}
               className={`py-2.5 px-3 rounded-2xl text-sm font-bold border-2 flex items-center justify-center gap-1.5 transition ${
-                session.theme === 'light'
+                theme === 'light'
                   ? 'border-emerald-500 bg-emerald-50 text-emerald-700'
                   : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
               }`}
@@ -188,7 +263,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               type="button"
               onClick={() => onThemeChange('dark')}
               className={`py-2.5 px-3 rounded-2xl text-sm font-bold border-2 flex items-center justify-center gap-1.5 transition ${
-                session.theme === 'dark'
+                theme === 'dark'
                   ? 'border-emerald-500 bg-emerald-950/40 text-emerald-300'
                   : 'border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
               }`}
@@ -241,24 +316,20 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
           <div className="text-xs text-emerald-600 dark:text-emerald-400 font-semibold">
             {tr.encryptionStatus}
           </div>
-          <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-slate-800/80 px-3 py-2 rounded-xl break-all">
-            {tr.familyRoomHash}: {session.familyId}
+          <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-slate-800/80 px-3 py-2 rounded-xl break-all" dir="ltr">
+            {tr.familyRoomHash}: {space.familyId}
           </div>
         </div>
       </div>
 
       {/* PWA Install Guide */}
-      <div className="rounded-3xl bg-white dark:bg-slate-900 p-5 border border-slate-200/70 dark:border-slate-800 shadow-sm space-y-3">
+      <div className="rounded-3xl bg-white dark:bg-slate-900 p-5 border border-slate-200/70 dark:border-slate-800 shadow-sm space-y-2.5">
         <div className="flex items-center gap-2 font-bold text-sm text-slate-900 dark:text-white">
           <Smartphone className="w-4 h-4 text-emerald-500" />
           {tr.installAppTitle}
         </div>
-        <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-          {tr.installIosTip}
-        </p>
-        <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-          {tr.installAndroidTip}
-        </p>
+        <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">{tr.installIosTip}</p>
+        <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">{tr.installAndroidTip}</p>
         {canInstallPwa && (
           <button
             type="button"
@@ -271,27 +342,38 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         )}
       </div>
 
-      {/* Demo Toggle & Sign Out */}
+      {/* Demo Toggle, Leave Space, Sign Out All */}
       <div className="space-y-2.5">
         <button
           type="button"
           onClick={onToggleDemo}
           className={`w-full py-3 rounded-2xl border text-xs font-bold flex items-center justify-center gap-2 transition ${
-            session.demoMode
+            space.demoMode
               ? 'border-amber-400 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300'
               : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200'
           }`}
         >
           <FlaskConical className="w-4 h-4" />
-          {session.demoMode ? tr.exitDemoBtn : tr.loadDemoBtn}
+          {space.demoMode ? tr.exitDemoBtn : tr.loadDemoBtn}
         </button>
 
         <button
           type="button"
           onClick={() => {
-            if (window.confirm(tr.signOutConfirm)) onSignOut();
+            if (window.confirm(tr.leaveSpaceConfirm)) onLeaveSpace();
           }}
-          className="w-full py-3 rounded-2xl bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 border border-rose-200/70 dark:border-rose-900 text-xs font-bold flex items-center justify-center gap-2 hover:bg-rose-100 dark:hover:bg-rose-950/70 transition"
+          className="w-full py-3 rounded-2xl bg-amber-50 dark:bg-amber-950/30 text-amber-700 dark:text-amber-300 border border-amber-200/70 dark:border-amber-900 text-xs font-bold flex items-center justify-center gap-2"
+        >
+          <Layers className="w-4 h-4" />
+          {tr.leaveSpaceBtn}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            if (window.confirm(tr.signOutConfirm)) onSignOutAll();
+          }}
+          className="w-full py-3 rounded-2xl bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 border border-rose-200/70 dark:border-rose-900 text-xs font-bold flex items-center justify-center gap-2"
         >
           <LogOut className="w-4 h-4" />
           {tr.signOutBtn}

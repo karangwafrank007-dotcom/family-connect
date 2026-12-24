@@ -15,8 +15,12 @@ import {
   Pin,
   Check,
   ShieldCheck,
+  Shield,
   Sun,
   Moon,
+  Globe,
+  Layers,
+  ChevronDown,
 } from 'lucide-react';
 import {
   AppTab,
@@ -24,40 +28,56 @@ import {
   CallType,
   ChatRoom,
   Language,
-  LocalSession,
   LocationData,
   MemberProfile,
   Message,
   ReplyPreview,
+  SavedSpace,
+  SpaceMeta,
   ThemeMode,
 } from './types';
 import {
-  clearSession,
   getLastReadMap,
   getOrCreateLocalUid,
+  loadActiveSpace,
   loadPreferredLanguage,
   loadPreferredTheme,
-  loadSession,
+  loadSavedSpaces,
   markRoomRead,
+  removeSavedSpace,
   savePreferredLanguage,
   savePreferredTheme,
-  saveSession,
+  saveSpaces,
+  setActiveSpaceId,
+  upsertSavedSpace,
 } from './lib/storage';
-import { clearKeyCache, deriveAesKey, deriveFamilyId, deriveJitsiRoomId } from './lib/crypto';
+import {
+  buildMagicInviteLink,
+  clearKeyCache,
+  clearMagicInviteParams,
+  deriveAesKey,
+  deriveFamilyId,
+  deriveJitsiRoomId,
+  parseMagicInviteParams,
+} from './lib/crypto';
 import { ensureAnonymousAuth } from './lib/firebase';
 import { requestCurrentLocation, watchUserLocation } from './lib/geo';
 import {
   buildDmRoomId,
   createCustomGroup,
+  getSpaceMeta,
+  removeMemberFromSpace,
   sendEncryptedMessage,
+  setMemberStatus,
   subscribeCustomGroups,
   subscribeMembers,
   subscribeRoomMessages,
+  subscribeSpaceMeta,
   toggleMessageReaction,
-  touchFamilyRoot,
   updateMemberLocation,
   updateMemberPresence,
   upsertMemberProfile,
+  upsertSpaceMeta,
 } from './lib/firestoreService';
 import {
   RingtonePlayer,
@@ -66,9 +86,9 @@ import {
   WebRTCCallController,
 } from './lib/webrtc';
 import { buildDemoGroups, buildDemoMembers, buildDemoMessages } from './lib/demoData';
-import { formatLastSeen, formatShortTime, t } from './lib/i18n';
+import { applyDocumentLanguage, formatLastSeen, formatShortTime, t } from './lib/i18n';
 import { Avatar } from './components/Avatar';
-import { OnboardingFlow } from './components/OnboardingFlow';
+import { OnboardingFlow, OnboardingResult } from './components/OnboardingFlow';
 import { ChatView } from './components/ChatView';
 import { FamilyMapTab } from './components/FamilyMapTab';
 import { MemberLocationDrawer } from './components/MemberLocationDrawer';
@@ -76,6 +96,10 @@ import { CreateGroupModal } from './components/CreateGroupModal';
 import { CallOverlay } from './components/CallOverlay';
 import { JitsiModal } from './components/JitsiModal';
 import { SettingsTab } from './components/SettingsTab';
+import { LanguagePickerModal } from './components/LanguagePickerModal';
+import { SpaceSwitcherDrawer } from './components/SpaceSwitcherDrawer';
+import { AdminControlsPanel } from './components/AdminControlsPanel';
+import { WaitingApprovalScreen } from './components/WaitingApprovalScreen';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -83,10 +107,16 @@ interface BeforeInstallPromptEvent extends Event {
 }
 
 const App: React.FC = () => {
-  const [session, setSession] = useState<LocalSession | null>(() => loadSession());
-  const [preferredLang, setPreferredLang] = useState<Language>(() => loadPreferredLanguage());
+  const magicInvite = useMemo(() => parseMagicInviteParams(), []);
+  const hasMagicInvite = Boolean(magicInvite.space && magicInvite.pass);
+
+  const [savedSpaces, setSavedSpaces] = useState<SavedSpace[]>(() => loadSavedSpaces());
+  const [activeSpace, setActiveSpace] = useState<SavedSpace | null>(() => loadActiveSpace());
+  const [showOnboardingModal, setShowOnboardingModal] = useState<boolean>(hasMagicInvite);
+  const [lang, setLang] = useState<Language>(() => loadPreferredLanguage());
   const [theme, setTheme] = useState<ThemeMode>(() => loadPreferredTheme());
   const [aesKey, setAesKey] = useState<CryptoKey | null>(null);
+  const [spaceMeta, setSpaceMeta] = useState<SpaceMeta | null>(null);
 
   const [activeTab, setActiveTab] = useState<AppTab>('chats');
   const [activeRoomId, setActiveRoomId] = useState<string>('public');
@@ -98,7 +128,10 @@ const App: React.FC = () => {
   const [firestoreGroups, setFirestoreGroups] = useState<ChatRoom[]>([]);
   const [roomMessages, setRoomMessages] = useState<Record<string, Message[]>>({});
   const [demoMessages, setDemoMessages] = useState<Record<string, Message[]>>({});
-  const [lastReadMap, setLastReadMap] = useState<Record<string, number>>(() => getLastReadMap());
+  const [lastReadMap, setLastReadMap] = useState<Record<string, number>>(() => {
+    const active = loadActiveSpace();
+    return active ? getLastReadMap(active.familyId) : {};
+  });
 
   const [myLocation, setMyLocation] = useState<LocationData | null>(null);
   const [locationStatus, setLocationStatus] = useState<'granted' | 'denied' | 'pending'>('pending');
@@ -107,9 +140,11 @@ const App: React.FC = () => {
   const [inspectedMember, setInspectedMember] = useState<MemberProfile | null>(null);
   const [showCreateGroup, setShowCreateGroup] = useState(false);
   const [showJitsi, setShowJitsi] = useState(false);
+  const [showLangModal, setShowLangModal] = useState(false);
+  const [showSpaceSwitcher, setShowSpaceSwitcher] = useState(false);
+  const [showAdminPanel, setShowAdminPanel] = useState(false);
   const [inviteToast, setInviteToast] = useState(false);
 
-  // PWA Install Prompt
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
 
   // WebRTC Calling state
@@ -124,10 +159,14 @@ const App: React.FC = () => {
   const webrtcRef = useRef<WebRTCCallController | null>(null);
   const ringtoneRef = useRef<RingtonePlayer>(new RingtonePlayer());
 
-  const lang: Language = session?.language || preferredLang;
   const tr = t(lang);
 
-  // Apply Dark/Light mode class
+  // Apply document lang & RTL direction (Arabic = rtl)
+  useEffect(() => {
+    applyDocumentLanguage(lang);
+  }, [lang]);
+
+  // Apply Dark/Light mode
   useEffect(() => {
     const root = document.documentElement;
     if (theme === 'dark') {
@@ -138,7 +177,7 @@ const App: React.FC = () => {
     savePreferredTheme(theme);
   }, [theme]);
 
-  // Network online/offline listeners
+  // Online/offline listeners
   useEffect(() => {
     const onOnline = () => setIsOnline(true);
     const onOffline = () => setIsOnline(false);
@@ -160,28 +199,53 @@ const App: React.FC = () => {
     return () => window.removeEventListener('beforeinstallprompt', handler);
   }, []);
 
-  // Derive AES-256 key whenever session loads
+  // Persist updates to active space inside savedSpaces list
+  const updateActiveSpaceRecord = useCallback((patch: Partial<SavedSpace>) => {
+    setActiveSpace((prev) => {
+      if (!prev) return prev;
+      const updated = { ...prev, ...patch };
+      setSavedSpaces((list) => {
+        const next = list.map((s) => (s.familyId === updated.familyId ? updated : s));
+        saveSpaces(next);
+        return next;
+      });
+      return updated;
+    });
+  }, []);
+
+  // Derive AES-256 key whenever active Space changes
   useEffect(() => {
-    if (!session) {
+    if (!activeSpace) {
       setAesKey(null);
+      setSpaceMeta(null);
       return;
     }
     let cancelled = false;
-    deriveAesKey(session.familyCode).then((key) => {
+    setFirestoreMembers([]);
+    setFirestoreGroups([]);
+    setRoomMessages({});
+    setLastReadMap(getLastReadMap(activeSpace.familyId));
+    setActiveRoomId('public');
+    setMobileChatOpen(false);
+
+    deriveAesKey(activeSpace.spaceName, activeSpace.spacePassword).then((key) => {
       if (!cancelled) setAesKey(key);
     });
-    if (session.demoMode) {
-      setDemoMessages(buildDemoMessages(session.uid));
+    if (activeSpace.demoMode) {
+      setDemoMessages(buildDemoMessages(activeSpace.uid));
+    } else {
+      setDemoMessages({});
     }
     return () => {
       cancelled = true;
     };
-  }, [session?.familyCode, session?.demoMode, session?.uid]);
+  }, [activeSpace?.familyId, activeSpace?.spaceName, activeSpace?.spacePassword]);
 
-  // Sync Firebase Auth + root + members + groups + incoming calls + presence
+  // Sync Firebase Auth + Space Meta + Members + Groups + Incoming Calls + Presence
   useEffect(() => {
-    if (!session || !aesKey) return;
+    if (!activeSpace || !aesKey) return;
     let active = true;
+    let unsubMeta: (() => void) | undefined;
     let unsubMembers: (() => void) | undefined;
     let unsubGroups: (() => void) | undefined;
     let unsubCalls: (() => void) | undefined;
@@ -190,49 +254,70 @@ const App: React.FC = () => {
       await ensureAnonymousAuth();
       if (!active) return;
 
-      touchFamilyRoot(session.familyId, aesKey).catch(() => {});
-      upsertMemberProfile({
-        familyId: session.familyId,
+      upsertSpaceMeta({
+        familyId: activeSpace.familyId,
         key: aesKey,
-        uid: session.uid,
-        name: session.name,
-        avatarColor: session.avatarColor,
-        avatarEmoji: session.avatarEmoji,
-        roleLabel: session.roleLabel,
-        online: navigator.onLine,
+        spaceName: activeSpace.spaceName,
+        adminUid: activeSpace.isCreator ? activeSpace.uid : undefined,
+        requireApproval: activeSpace.isCreator ? activeSpace.requireApproval : undefined,
       }).catch(() => {});
 
-      unsubMembers = subscribeMembers(session.familyId, aesKey, session.uid, (list) => {
-        setFirestoreMembers(list);
-      });
+      upsertMemberProfile({
+        familyId: activeSpace.familyId,
+        key: aesKey,
+        uid: activeSpace.uid,
+        name: activeSpace.name,
+        avatarColor: activeSpace.avatarColor,
+        avatarEmoji: activeSpace.avatarEmoji,
+        roleLabel: activeSpace.roleLabel,
+        online: navigator.onLine,
+        status: activeSpace.approvalStatus,
+        isAdmin: activeSpace.isCreator,
+      }).catch(() => {});
 
-      unsubGroups = subscribeCustomGroups(session.familyId, aesKey, session.uid, (groups) => {
-        setFirestoreGroups(groups);
-      });
-
-      unsubCalls = subscribeIncomingCalls(session.familyId, session.uid, (call) => {
-        if (call && !activeCall) {
-          setIncomingCall(call);
-          ringtoneRef.current.start('incoming');
-        } else if (!call) {
-          setIncomingCall(null);
-          if (!activeCall) ringtoneRef.current.stop();
+      unsubMeta = subscribeSpaceMeta(activeSpace.familyId, aesKey, (meta) => {
+        setSpaceMeta(meta);
+        if (meta && typeof meta.requireApproval === 'boolean') {
+          updateActiveSpaceRecord({ requireApproval: meta.requireApproval });
         }
       });
+
+      unsubMembers = subscribeMembers(activeSpace.familyId, aesKey, activeSpace.uid, (list) => {
+        setFirestoreMembers(list);
+        const me = list.find((m) => m.uid === activeSpace.uid);
+        if (me?.status && me.status !== activeSpace.approvalStatus) {
+          updateActiveSpaceRecord({ approvalStatus: me.status });
+        }
+      });
+
+      if (activeSpace.approvalStatus === 'approved') {
+        unsubGroups = subscribeCustomGroups(activeSpace.familyId, aesKey, activeSpace.uid, (groups) => {
+          setFirestoreGroups(groups);
+        });
+
+        unsubCalls = subscribeIncomingCalls(activeSpace.familyId, activeSpace.uid, (call) => {
+          if (call && !activeCall) {
+            setIncomingCall(call);
+            ringtoneRef.current.start('incoming');
+          } else if (!call) {
+            setIncomingCall(null);
+            if (!activeCall) ringtoneRef.current.stop();
+          }
+        });
+      }
     })();
 
-    // Presence heartbeat every 60s + visibility changes
     const heartbeat = window.setInterval(() => {
       if (navigator.onLine) {
-        updateMemberPresence(session.familyId, session.uid, true);
+        updateMemberPresence(activeSpace.familyId, activeSpace.uid, true);
       }
     }, 60 * 1000);
 
     const onVis = () => {
-      updateMemberPresence(session.familyId, session.uid, !document.hidden && navigator.onLine);
+      updateMemberPresence(activeSpace.familyId, activeSpace.uid, !document.hidden && navigator.onLine);
     };
     const onUnload = () => {
-      updateMemberPresence(session.familyId, session.uid, false);
+      updateMemberPresence(activeSpace.familyId, activeSpace.uid, false);
     };
     document.addEventListener('visibilitychange', onVis);
     window.addEventListener('beforeunload', onUnload);
@@ -242,22 +327,23 @@ const App: React.FC = () => {
       clearInterval(heartbeat);
       document.removeEventListener('visibilitychange', onVis);
       window.removeEventListener('beforeunload', onUnload);
+      unsubMeta?.();
       unsubMembers?.();
       unsubGroups?.();
       unsubCalls?.();
     };
-  }, [session?.familyId, session?.uid, aesKey]);
+  }, [activeSpace?.familyId, activeSpace?.uid, activeSpace?.approvalStatus, aesKey]);
 
-  // Automatic silent Safety Location tracking in foreground
+  // Automatic silent GPS updates (only when approved)
   const pushMyLocation = useCallback(
     async (loc: LocationData) => {
       setMyLocation(loc);
       setLocationStatus('granted');
-      if (session && aesKey) {
-        await updateMemberLocation(session.familyId, aesKey, session.uid, loc).catch(() => {});
+      if (activeSpace && aesKey && activeSpace.approvalStatus === 'approved') {
+        await updateMemberLocation(activeSpace.familyId, aesKey, activeSpace.uid, loc).catch(() => {});
       }
     },
-    [session, aesKey]
+    [activeSpace, aesKey]
   );
 
   const refreshLocationNow = useCallback(async () => {
@@ -273,14 +359,12 @@ const App: React.FC = () => {
   }, [pushMyLocation]);
 
   useEffect(() => {
-    if (!session || !aesKey) return;
+    if (!activeSpace || !aesKey || activeSpace.approvalStatus !== 'approved') return;
 
-    // Immediate silent fix on open
     requestCurrentLocation()
       .then((loc) => pushMyLocation(loc))
       .catch(() => setLocationStatus((prev) => (prev === 'granted' ? prev : 'denied')));
 
-    // Continuous foreground watchPosition (throttled >50m or >5min)
     const stopWatch = watchUserLocation(
       (loc) => pushMyLocation(loc),
       () => {}
@@ -299,92 +383,114 @@ const App: React.FC = () => {
       stopWatch();
       document.removeEventListener('visibilitychange', onVis);
     };
-  }, [session?.familyId, session?.uid, aesKey, pushMyLocation]);
+  }, [activeSpace?.familyId, activeSpace?.approvalStatus, aesKey, pushMyLocation]);
 
-  // Subscribe to messages for the active room
+  // Subscribe to active room messages
   useEffect(() => {
-    if (!session || !aesKey || !activeRoomId || activeRoomId.startsWith('demo_')) return;
-    const unsub = subscribeRoomMessages(session.familyId, activeRoomId, aesKey, (msgs) => {
+    if (
+      !activeSpace ||
+      !aesKey ||
+      activeSpace.approvalStatus !== 'approved' ||
+      !activeRoomId ||
+      activeRoomId.startsWith('demo_')
+    ) {
+      return;
+    }
+    const unsub = subscribeRoomMessages(activeSpace.familyId, activeRoomId, aesKey, (msgs) => {
       setRoomMessages((prev) => ({ ...prev, [activeRoomId]: msgs }));
     });
     return () => unsub();
-  }, [session?.familyId, activeRoomId, aesKey]);
+  }, [activeSpace?.familyId, activeSpace?.approvalStatus, activeRoomId, aesKey]);
 
-  // Also subscribe to public room messages in background for unread counter
+  // Background public lobby messages for unread badge
   useEffect(() => {
-    if (!session || !aesKey || activeRoomId === 'public') return;
-    const unsub = subscribeRoomMessages(session.familyId, 'public', aesKey, (msgs) => {
+    if (!activeSpace || !aesKey || activeSpace.approvalStatus !== 'approved' || activeRoomId === 'public') {
+      return;
+    }
+    const unsub = subscribeRoomMessages(activeSpace.familyId, 'public', aesKey, (msgs) => {
       setRoomMessages((prev) => ({ ...prev, public: msgs }));
     });
     return () => unsub();
-  }, [session?.familyId, aesKey, activeRoomId]);
+  }, [activeSpace?.familyId, activeSpace?.approvalStatus, aesKey, activeRoomId]);
 
-  // Combined member list (current user + real Firestore members + optional local demo members)
+  const isAdmin = Boolean(
+    activeSpace && (activeSpace.isCreator || (spaceMeta?.adminUid && spaceMeta.adminUid === activeSpace.uid))
+  );
+
+  const pendingMembers = useMemo(
+    () => firestoreMembers.filter((m) => m.status === 'pending'),
+    [firestoreMembers]
+  );
+
   const currentUserMember: MemberProfile = useMemo(() => {
-    const existing = firestoreMembers.find((m) => m.uid === session?.uid);
+    const existing = firestoreMembers.find((m) => m.uid === activeSpace?.uid);
     return {
-      uid: session?.uid || 'me',
-      name: session?.name || 'Me',
-      avatarColor: session?.avatarColor || 'emerald',
-      avatarEmoji: session?.avatarEmoji || '',
-      roleLabel: session?.roleLabel || '',
+      uid: activeSpace?.uid || 'me',
+      name: activeSpace?.name || 'Me',
+      avatarColor: activeSpace?.avatarColor || 'emerald',
+      avatarEmoji: activeSpace?.avatarEmoji || '',
+      roleLabel: activeSpace?.roleLabel || '',
       online: isOnline,
       lastActiveAt: Date.now(),
       location: myLocation || existing?.location || null,
       locationStatus,
+      status: activeSpace?.approvalStatus || 'approved',
+      isAdmin,
       isCurrentUser: true,
     };
-  }, [session, firestoreMembers, myLocation, isOnline, locationStatus]);
+  }, [activeSpace, firestoreMembers, myLocation, isOnline, locationStatus, isAdmin]);
 
-  const allMembers: MemberProfile[] = useMemo(() => {
-    if (!session) return [];
+  const approvedMembers: MemberProfile[] = useMemo(() => {
+    if (!activeSpace) return [];
     const byUid = new Map<string, MemberProfile>();
-    byUid.set(session.uid, currentUserMember);
+    byUid.set(activeSpace.uid, currentUserMember);
     firestoreMembers.forEach((m) => {
-      if (m.uid !== session.uid) byUid.set(m.uid, m);
+      if (m.uid === activeSpace.uid) return;
+      if (m.status && m.status !== 'approved') return;
+      byUid.set(m.uid, m);
     });
-    if (session.demoMode) {
-      buildDemoMembers(session.uid).forEach((m) => {
+    if (activeSpace.demoMode) {
+      buildDemoMembers(activeSpace.uid).forEach((m) => {
         if (!byUid.has(m.uid)) byUid.set(m.uid, m);
       });
     }
     return Array.from(byUid.values());
-  }, [session, currentUserMember, firestoreMembers]);
+  }, [activeSpace, currentUserMember, firestoreMembers]);
 
   const allGroups: ChatRoom[] = useMemo(() => {
-    if (!session) return [];
-    return session.demoMode
-      ? [...firestoreGroups, ...buildDemoGroups(session.uid)]
+    if (!activeSpace) return [];
+    return activeSpace.demoMode
+      ? [...firestoreGroups, ...buildDemoGroups(activeSpace.uid)]
       : firestoreGroups;
-  }, [session, firestoreGroups]);
+  }, [activeSpace, firestoreGroups]);
 
   const publicRoom: ChatRoom = useMemo(
     () => ({
       id: 'public',
       type: 'public',
       name: tr.publicRoomTitle,
-      memberIds: allMembers.map((m) => m.uid),
+      memberIds: approvedMembers.map((m) => m.uid),
       createdBy: 'system',
       createdAt: 0,
     }),
-    [tr.publicRoomTitle, allMembers]
+    [tr.publicRoomTitle, approvedMembers]
   );
 
   const dmRooms: ChatRoom[] = useMemo(() => {
-    if (!session) return [];
-    return allMembers
-      .filter((m) => m.uid !== session.uid)
+    if (!activeSpace) return [];
+    return approvedMembers
+      .filter((m) => m.uid !== activeSpace.uid)
       .map((m) => ({
-        id: buildDmRoomId(session.uid, m.uid),
+        id: buildDmRoomId(activeSpace.uid, m.uid),
         type: 'dm' as const,
         name: m.name,
-        memberIds: [session.uid, m.uid],
+        memberIds: [activeSpace.uid, m.uid],
         color: m.avatarColor,
-        createdBy: session.uid,
+        createdBy: activeSpace.uid,
         createdAt: m.lastActiveAt,
         isDemo: m.isDemo,
       }));
-  }, [session, allMembers]);
+  }, [activeSpace, approvedMembers]);
 
   const activeRoom: ChatRoom = useMemo(() => {
     if (activeRoomId === 'public') return publicRoom;
@@ -397,70 +503,75 @@ const App: React.FC = () => {
 
   const activeMessages: Message[] = useMemo(() => {
     const live = roomMessages[activeRoom.id] || [];
-    const demo = session?.demoMode ? demoMessages[activeRoom.id] || [] : [];
+    const demo = activeSpace?.demoMode ? demoMessages[activeRoom.id] || [] : [];
     if (demo.length === 0) return live;
     return [...demo, ...live].sort((a, b) => a.createdAt - b.createdAt);
-  }, [roomMessages, demoMessages, activeRoom.id, session?.demoMode]);
+  }, [roomMessages, demoMessages, activeRoom.id, activeSpace?.demoMode]);
 
-  // Mark active room as read when opened / new messages arrive
   useEffect(() => {
-    if (!session || activeTab !== 'chats') return;
-    if (activeMessages.length === 0) return;
+    if (!activeSpace || activeTab !== 'chats' || activeMessages.length === 0) return;
     const latest = activeMessages[activeMessages.length - 1].createdAt;
     if ((lastReadMap[activeRoom.id] || 0) < latest) {
-      markRoomRead(activeRoom.id, latest);
+      markRoomRead(activeSpace.familyId, activeRoom.id, latest);
       setLastReadMap((prev) => ({ ...prev, [activeRoom.id]: latest }));
     }
-  }, [activeRoom.id, activeMessages.length, activeTab, session]);
+  }, [activeRoom.id, activeMessages.length, activeTab, activeSpace]);
 
   const getUnreadCount = (roomId: string): number => {
     const lastRead = lastReadMap[roomId] || 0;
     const msgs = roomMessages[roomId] || [];
-    return msgs.filter((m) => m.senderId !== session?.uid && m.createdAt > lastRead).length;
+    return msgs.filter((m) => m.senderId !== activeSpace?.uid && m.createdAt > lastRead).length;
   };
 
-  // Onboarding completion
-  const handleOnboardingComplete = async (res: {
-    language: Language;
-    familyCode: string;
-    name: string;
-    avatarColor: string;
-    avatarEmoji: string;
-    roleLabel: string;
-    location: LocationData | null;
-    locationStatus: 'granted' | 'denied' | 'pending';
-  }) => {
-    const [familyId, jitsiRoomId] = await Promise.all([
-      deriveFamilyId(res.familyCode),
-      deriveJitsiRoomId(res.familyCode),
+  // Language handler (updates UI & RTL immediately)
+  const handleLanguageChange = (nextLang: Language) => {
+    setLang(nextLang);
+    savePreferredLanguage(nextLang, true);
+    applyDocumentLanguage(nextLang);
+  };
+
+  const handleThemeChange = (nextTheme: ThemeMode) => {
+    setTheme(nextTheme);
+  };
+
+  // Onboarding Create/Join Space completion
+  const handleOnboardingComplete = async (res: OnboardingResult) => {
+    handleLanguageChange(res.language);
+    const [familyId, jitsiRoomId, key] = await Promise.all([
+      deriveFamilyId(res.spaceName, res.spacePassword),
+      deriveJitsiRoomId(res.spaceName, res.spacePassword),
+      deriveAesKey(res.spaceName, res.spacePassword),
     ]);
     const uid = getOrCreateLocalUid();
-    const newSession: LocalSession = {
-      familyCode: res.familyCode,
-      familyId,
-      jitsiRoomId,
-      uid,
-      name: res.name,
-      avatarColor: res.avatarColor,
-      avatarEmoji: res.avatarEmoji,
-      roleLabel: res.roleLabel,
-      language: res.language,
-      theme,
-      locationPermissionAsked: true,
-      demoMode: false,
-    };
 
-    saveSession(newSession);
-    setPreferredLang(res.language);
-    setSession(newSession);
-    if (res.location) setMyLocation(res.location);
-    setLocationStatus(res.locationStatus);
+    let isCreator = res.mode === 'create';
+    let approvalRequired = res.mode === 'create' ? res.requireApproval : false;
+    let initialStatus: SavedSpace['approvalStatus'] = 'approved';
 
-    // Push initial profile + encrypted GPS location
     try {
       await ensureAnonymousAuth();
-      const key = await deriveAesKey(res.familyCode);
-      setAesKey(key);
+      if (res.mode === 'join') {
+        const meta = await getSpaceMeta(familyId, key);
+        if (meta) {
+          approvalRequired = Boolean(meta.requireApproval);
+          if (meta.adminUid === uid) {
+            isCreator = true;
+            initialStatus = 'approved';
+          } else if (approvalRequired) {
+            initialStatus = 'pending';
+          }
+        }
+      } else {
+        await upsertSpaceMeta({
+          familyId,
+          key,
+          spaceName: res.spaceName,
+          adminUid: uid,
+          requireApproval: res.requireApproval,
+          isNew: true,
+        });
+      }
+
       await upsertMemberProfile({
         familyId,
         key,
@@ -472,29 +583,72 @@ const App: React.FC = () => {
         online: navigator.onLine,
         locationStatus: res.locationStatus,
         location: res.location,
+        status: initialStatus,
+        isAdmin: isCreator,
       });
     } catch {
-      // IndexedDB persistence handles offline queue gracefully
+      // Offline writes queue cleanly via Firestore IndexedDB persistence
     }
+
+    const newSpace: SavedSpace = {
+      familyId,
+      spaceName: res.spaceName,
+      spacePassword: res.spacePassword,
+      jitsiRoomId,
+      uid,
+      name: res.name,
+      avatarColor: res.avatarColor,
+      avatarEmoji: res.avatarEmoji,
+      roleLabel: res.roleLabel,
+      isCreator,
+      requireApproval: approvalRequired,
+      approvalStatus: initialStatus,
+      demoMode: false,
+      joinedAt: Date.now(),
+    };
+
+    const nextList = upsertSavedSpace(newSpace);
+    setSavedSpaces(nextList);
+    setActiveSpace(newSpace);
+    setAesKey(key);
+    setShowOnboardingModal(false);
+    clearMagicInviteParams();
+    if (res.location) setMyLocation(res.location);
+    setLocationStatus(res.locationStatus);
   };
 
-  const handleLanguageChange = (nextLang: Language) => {
-    setPreferredLang(nextLang);
-    savePreferredLanguage(nextLang);
-    if (session) {
-      const updated = { ...session, language: nextLang };
-      setSession(updated);
-      saveSession(updated);
-    }
+  const handleSelectSpace = (space: SavedSpace) => {
+    setActiveSpaceId(space.familyId);
+    setActiveSpace(space);
+    setShowSpaceSwitcher(false);
+    setActiveTab('chats');
   };
 
-  const handleThemeChange = (nextTheme: ThemeMode) => {
-    setTheme(nextTheme);
-    if (session) {
-      const updated = { ...session, theme: nextTheme };
-      setSession(updated);
-      saveSession(updated);
+  const handleLeaveSpace = (familyId: string) => {
+    if (activeSpace?.familyId === familyId) {
+      updateMemberPresence(familyId, activeSpace.uid, false).catch(() => {});
     }
+    const nextList = removeSavedSpace(familyId);
+    setSavedSpaces(nextList);
+    setActiveSpace(nextList[0] || null);
+    setShowSpaceSwitcher(false);
+    setShowAdminPanel(false);
+  };
+
+  const handleSignOutAll = () => {
+    if (activeSpace) {
+      updateMemberPresence(activeSpace.familyId, activeSpace.uid, false).catch(() => {});
+    }
+    clearKeyCache();
+    saveSpaces([]);
+    setActiveSpaceId(null);
+    setSavedSpaces([]);
+    setActiveSpace(null);
+    setFirestoreMembers([]);
+    setFirestoreGroups([]);
+    setRoomMessages({});
+    setDemoMessages({});
+    setActiveTab('chats');
   };
 
   const handleUpdateProfile = async (patch: {
@@ -502,18 +656,16 @@ const App: React.FC = () => {
     avatarColor: string;
     roleLabel: string;
   }) => {
-    if (!session) return;
-    const updated = { ...session, ...patch };
-    setSession(updated);
-    saveSession(updated);
+    if (!activeSpace) return;
+    updateActiveSpaceRecord(patch);
     if (aesKey) {
       await upsertMemberProfile({
-        familyId: session.familyId,
+        familyId: activeSpace.familyId,
         key: aesKey,
-        uid: session.uid,
+        uid: activeSpace.uid,
         name: patch.name,
         avatarColor: patch.avatarColor,
-        avatarEmoji: session.avatarEmoji,
+        avatarEmoji: activeSpace.avatarEmoji,
         roleLabel: patch.roleLabel,
         online: navigator.onLine,
       }).catch(() => {});
@@ -521,41 +673,24 @@ const App: React.FC = () => {
   };
 
   const handleToggleDemo = () => {
-    if (!session) return;
-    const nextDemo = !session.demoMode;
-    const updated = { ...session, demoMode: nextDemo };
-    setSession(updated);
-    saveSession(updated);
-    setDemoMessages(nextDemo ? buildDemoMessages(session.uid) : {});
+    if (!activeSpace) return;
+    const nextDemo = !activeSpace.demoMode;
+    updateActiveSpaceRecord({ demoMode: nextDemo });
+    setDemoMessages(nextDemo ? buildDemoMessages(activeSpace.uid) : {});
     if (!nextDemo && activeRoomId.startsWith('demo_')) {
       setActiveRoomId('public');
     }
   };
 
-  const handleSignOut = () => {
-    if (session) {
-      updateMemberPresence(session.familyId, session.uid, false).catch(() => {});
-    }
-    clearKeyCache();
-    clearSession();
-    setSession(null);
-    setFirestoreMembers([]);
-    setFirestoreGroups([]);
-    setRoomMessages({});
-    setDemoMessages({});
-    setActiveRoomId('public');
-    setActiveTab('chats');
-  };
-
   // Messaging actions
   const handleSendText = async (text: string, replyTo?: ReplyPreview | null) => {
-    if (!session || !aesKey) return;
+    if (!activeSpace || !aesKey) return;
     if (activeRoom.isDemo) {
       const msg: Message = {
         id: `local_${Date.now()}`,
         roomId: activeRoom.id,
-        senderId: session.uid,
-        senderName: session.name,
+        senderId: activeSpace.uid,
+        senderName: activeSpace.name,
         type: 'text',
         text,
         replyTo: replyTo || null,
@@ -570,11 +705,11 @@ const App: React.FC = () => {
     }
 
     await sendEncryptedMessage({
-      familyId: session.familyId,
+      familyId: activeSpace.familyId,
       roomId: activeRoom.id,
       key: aesKey,
-      senderId: session.uid,
-      senderName: session.name,
+      senderId: activeSpace.uid,
+      senderName: activeSpace.name,
       type: 'text',
       text,
       replyTo,
@@ -587,13 +722,13 @@ const App: React.FC = () => {
     durationSec: number,
     replyTo?: ReplyPreview | null
   ) => {
-    if (!session || !aesKey) return;
+    if (!activeSpace || !aesKey) return;
     if (activeRoom.isDemo) {
       const msg: Message = {
         id: `local_v_${Date.now()}`,
         roomId: activeRoom.id,
-        senderId: session.uid,
-        senderName: session.name,
+        senderId: activeSpace.uid,
+        senderName: activeSpace.name,
         type: 'voice',
         text: '',
         voiceDataUrl: dataUrl,
@@ -610,11 +745,11 @@ const App: React.FC = () => {
     }
 
     await sendEncryptedMessage({
-      familyId: session.familyId,
+      familyId: activeSpace.familyId,
       roomId: activeRoom.id,
       key: aesKey,
-      senderId: session.uid,
-      senderName: session.name,
+      senderId: activeSpace.uid,
+      senderName: activeSpace.name,
       type: 'voice',
       text: '',
       voiceDataUrl: dataUrl,
@@ -624,12 +759,8 @@ const App: React.FC = () => {
     });
   };
 
-  const handleToggleReaction = (
-    messageId: string,
-    emoji: string,
-    currentlyReacted: boolean
-  ) => {
-    if (!session) return;
+  const handleToggleReaction = (messageId: string, emoji: string, currentlyReacted: boolean) => {
+    if (!activeSpace) return;
     if (activeRoom.isDemo || messageId.startsWith('d_') || messageId.startsWith('local_')) {
       setDemoMessages((prev) => {
         const list = prev[activeRoom.id] || [];
@@ -639,8 +770,8 @@ const App: React.FC = () => {
             if (m.id !== messageId) return m;
             const current = m.reactions[emoji] || [];
             const next = currentlyReacted
-              ? current.filter((u) => u !== session.uid)
-              : [...current, session.uid];
+              ? current.filter((u) => u !== activeSpace.uid)
+              : [...current, activeSpace.uid];
             return { ...m, reactions: { ...m.reactions, [emoji]: next } };
           }),
         };
@@ -649,11 +780,11 @@ const App: React.FC = () => {
     }
 
     toggleMessageReaction({
-      familyId: session.familyId,
+      familyId: activeSpace.familyId,
       roomId: activeRoom.id,
       messageId,
       emoji,
-      uid: session.uid,
+      uid: activeSpace.uid,
       currentlyReacted,
     });
   };
@@ -663,20 +794,14 @@ const App: React.FC = () => {
     color: string;
     memberIds: string[];
   }) => {
-    if (!session || !aesKey) return;
-    const onlyDemo = params.memberIds.every((id) => id.startsWith('demo_'));
-    if (session.demoMode && onlyDemo) {
-      const id = `demo_grp_${Date.now()}`;
-      setDemoMessages((prev) => ({ ...prev, [id]: [] }));
-      // Open public note or live group if mixed
-    }
+    if (!activeSpace || !aesKey) return;
     const newId = await createCustomGroup({
-      familyId: session.familyId,
+      familyId: activeSpace.familyId,
       key: aesKey,
       name: params.name,
       color: params.color,
       memberIds: params.memberIds,
-      createdBy: session.uid,
+      createdBy: activeSpace.uid,
     });
     setActiveRoomId(newId);
     setActiveTab('chats');
@@ -684,13 +809,13 @@ const App: React.FC = () => {
   };
 
   const openDirectChat = (member: MemberProfile) => {
-    if (!session || member.uid === session.uid) return;
-    setActiveRoomId(buildDmRoomId(session.uid, member.uid));
+    if (!activeSpace || member.uid === activeSpace.uid) return;
+    setActiveRoomId(buildDmRoomId(activeSpace.uid, member.uid));
     setActiveTab('chats');
     setMobileChatOpen(true);
   };
 
-  // WebRTC 1-on-1 Calls
+  // WebRTC Calls
   const cleanupCall = () => {
     ringtoneRef.current.stop();
     webrtcRef.current?.cleanup();
@@ -705,16 +830,16 @@ const App: React.FC = () => {
   };
 
   const startCall = async (peer: MemberProfile, type: CallType) => {
-    if (!session) return;
+    if (!activeSpace) return;
     if (peer.isDemo) {
       setDemoCallActive(true);
       setActiveCall({
         id: 'demo_call',
         type,
         status: 'ringing',
-        callerId: session.uid,
-        callerName: session.name,
-        callerAvatarColor: session.avatarColor,
+        callerId: activeSpace.uid,
+        callerName: activeSpace.name,
+        callerAvatarColor: activeSpace.avatarColor,
         calleeId: peer.uid,
         calleeName: peer.name,
         calleeAvatarColor: peer.avatarColor,
@@ -726,26 +851,24 @@ const App: React.FC = () => {
     const ctrl = new WebRTCCallController();
     webrtcRef.current = ctrl;
     ringtoneRef.current.start('outgoing');
-
-    const tempCall: CallSession = {
+    setActiveCall({
       id: 'pending',
       type,
       status: 'ringing',
-      callerId: session.uid,
-      callerName: session.name,
-      callerAvatarColor: session.avatarColor,
+      callerId: activeSpace.uid,
+      callerName: activeSpace.name,
+      callerAvatarColor: activeSpace.avatarColor,
       calleeId: peer.uid,
       calleeName: peer.name,
       calleeAvatarColor: peer.avatarColor,
       createdAt: Date.now(),
-    };
-    setActiveCall(tempCall);
+    });
 
     try {
       const id = await ctrl.startOutgoingCall({
-        familyId: session.familyId,
+        familyId: activeSpace.familyId,
         type,
-        caller: { uid: session.uid, name: session.name, avatarColor: session.avatarColor },
+        caller: { uid: activeSpace.uid, name: activeSpace.name, avatarColor: activeSpace.avatarColor },
         callee: { uid: peer.uid, name: peer.name, avatarColor: peer.avatarColor },
         onRemoteStream: (stream) => setRemoteStream(new MediaStream(stream.getTracks())),
         onStatusChange: (status) => {
@@ -766,7 +889,7 @@ const App: React.FC = () => {
   };
 
   const acceptIncomingCall = async () => {
-    if (!session || !incomingCall) return;
+    if (!activeSpace || !incomingCall) return;
     ringtoneRef.current.stop();
     const call = incomingCall;
     setIncomingCall(null);
@@ -776,7 +899,7 @@ const App: React.FC = () => {
     webrtcRef.current = ctrl;
     try {
       await ctrl.answerIncomingCall({
-        familyId: session.familyId,
+        familyId: activeSpace.familyId,
         call,
         onRemoteStream: (stream) => setRemoteStream(new MediaStream(stream.getTracks())),
         onStatusChange: (status) => {
@@ -795,30 +918,31 @@ const App: React.FC = () => {
   };
 
   const declineIncomingCall = async () => {
-    if (!session || !incomingCall) return;
+    if (!activeSpace || !incomingCall) return;
     const id = incomingCall.id;
     ringtoneRef.current.stop();
     setIncomingCall(null);
-    await updateCallStatus(session.familyId, id, 'declined');
+    await updateCallStatus(activeSpace.familyId, id, 'declined');
   };
 
   const hangupActiveCall = async () => {
     const id = activeCall?.id || webrtcRef.current?.callId;
-    if (session && id && id !== 'demo_call' && id !== 'pending') {
-      await updateCallStatus(session.familyId, id, 'ended');
+    if (activeSpace && id && id !== 'demo_call' && id !== 'pending') {
+      await updateCallStatus(activeSpace.familyId, id, 'ended');
     }
     cleanupCall();
   };
 
   const handleInviteFamily = async () => {
-    if (!session) return;
-    const msg = tr.inviteMessage(session.familyCode);
+    if (!activeSpace) return;
+    const link = buildMagicInviteLink(activeSpace.spaceName, activeSpace.spacePassword);
+    const msg = tr.inviteMessage(activeSpace.spaceName, activeSpace.spacePassword, link);
     if (navigator.share) {
       try {
-        await navigator.share({ title: tr.appName, text: msg });
+        await navigator.share({ title: activeSpace.spaceName, text: msg });
         return;
       } catch {
-        // fallback to clipboard
+        // fallback
       }
     }
     try {
@@ -836,27 +960,65 @@ const App: React.FC = () => {
     setInstallPrompt(null);
   };
 
-  // Show onboarding on first launch
-  if (!session) {
+  // First launch OR creating/joining another Space OR Magic Invite Link
+  if (!activeSpace || showOnboardingModal) {
     return (
       <OnboardingFlow
-        initialLanguage={preferredLang}
+        initialLanguage={lang}
+        skipLanguageStep={Boolean(activeSpace) && !hasMagicInvite}
+        prefillSpaceName={hasMagicInvite ? magicInvite.space : undefined}
+        prefillSpacePassword={hasMagicInvite ? magicInvite.pass : undefined}
         onLanguageChange={handleLanguageChange}
+        onCancel={activeSpace ? () => setShowOnboardingModal(false) : undefined}
         onComplete={handleOnboardingComplete}
       />
+    );
+  }
+
+  // Gate pending, rejected, or removed joiners until approved
+  if (activeSpace.approvalStatus !== 'approved') {
+    return (
+      <>
+        <WaitingApprovalScreen
+          spaceName={activeSpace.spaceName}
+          status={activeSpace.approvalStatus}
+          lang={lang}
+          hasOtherSpaces={savedSpaces.length > 1}
+          onOpenLanguage={() => setShowLangModal(true)}
+          onOpenSwitcher={() => setShowSpaceSwitcher(true)}
+          onLeaveSpace={() => handleLeaveSpace(activeSpace.familyId)}
+        />
+        {showLangModal && (
+          <LanguagePickerModal
+            currentLang={lang}
+            onSelect={handleLanguageChange}
+            onClose={() => setShowLangModal(false)}
+          />
+        )}
+        {showSpaceSwitcher && (
+          <SpaceSwitcherDrawer
+            lang={lang}
+            spaces={savedSpaces}
+            activeFamilyId={activeSpace.familyId}
+            onSelectSpace={handleSelectSpace}
+            onAddSpace={() => setShowOnboardingModal(true)}
+            onLeaveSpace={handleLeaveSpace}
+            onClose={() => setShowSpaceSwitcher(false)}
+          />
+        )}
+      </>
     );
   }
 
   const filteredQuery = searchQuery.trim().toLowerCase();
   const filteredGroups = allGroups.filter((g) => g.name.toLowerCase().includes(filteredQuery));
   const filteredDms = dmRooms.filter((d) => d.name.toLowerCase().includes(filteredQuery));
-  const otherMembersCount = allMembers.length;
 
   const renderChatListSidebar = () => (
-    <div className="h-full flex flex-col bg-white dark:bg-slate-900 md:border-r border-slate-200 dark:border-slate-800">
-      {/* Top App Bar */}
-      <div className="safe-top shrink-0 px-4 pt-3 pb-2.5 flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2.5 min-w-0">
+    <div className="h-full flex flex-col bg-white dark:bg-slate-900 md:border-e border-slate-200 dark:border-slate-800">
+      {/* Top App Bar with Space Switcher, Globe Language Picker, Admin badge */}
+      <div className="safe-top shrink-0 px-3.5 pt-3 pb-2.5 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
           <button
             type="button"
             onClick={() => setInspectedMember(currentUserMember)}
@@ -872,25 +1034,47 @@ const App: React.FC = () => {
               showStatus
             />
           </button>
-          <div className="min-w-0">
-            <h1 className="font-extrabold text-lg text-slate-900 dark:text-white leading-tight truncate">
-              {tr.appName}
-            </h1>
-            <div className="flex items-center gap-1.5 text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">
-              <ShieldCheck className="w-3 h-3 shrink-0" />
-              <span className="truncate">AES-256 · {tr.joinedCount(otherMembersCount)}</span>
+
+          <button
+            type="button"
+            onClick={() => setShowSpaceSwitcher(true)}
+            className="min-w-0 text-start rounded-xl px-1.5 py-1 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
+            title={tr.switchSpace}
+          >
+            <div className="flex items-center gap-1 font-extrabold text-sm text-slate-900 dark:text-white leading-tight truncate">
+              <span className="truncate max-w-[140px]">{activeSpace.spaceName}</span>
+              <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
             </div>
-          </div>
+            <div className="flex items-center gap-1 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+              <ShieldCheck className="w-3 h-3 shrink-0" />
+              <span className="truncate">AES-256 · {tr.joinedCount(approvedMembers.length)}</span>
+            </div>
+          </button>
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => setShowAdminPanel(true)}
+              className="relative w-8 h-8 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 flex items-center justify-center"
+              title={tr.adminControlsTitle}
+            >
+              <Shield className="w-4 h-4" />
+              {pendingMembers.length > 0 && (
+                <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-amber-400 text-slate-950 text-[9px] font-black flex items-center justify-center">
+                  {pendingMembers.length}
+                </span>
+              )}
+            </button>
+          )}
           <button
             type="button"
-            onClick={() => handleLanguageChange(lang === 'rw' ? 'en' : 'rw')}
-            className="px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-[11px] font-extrabold text-slate-700 dark:text-slate-200 hover:bg-emerald-50 dark:hover:bg-emerald-950/50 transition"
-            title={tr.languageSetting}
+            onClick={() => setShowLangModal(true)}
+            className="w-8 h-8 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center"
+            title={tr.changeLanguage}
           >
-            {lang === 'rw' ? 'RW' : 'EN'}
+            <Globe className="w-4 h-4" />
           </button>
           <button
             type="button"
@@ -927,17 +1111,13 @@ const App: React.FC = () => {
       </div>
 
       {/* Demo mode banner */}
-      {session.demoMode && (
+      {activeSpace.demoMode && (
         <div className="mx-4 mb-2 px-3 py-2 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 flex items-center justify-between gap-2 text-[11px] text-amber-800 dark:text-amber-200">
           <span className="truncate font-medium">
-            <FlaskConical className="w-3.5 h-3.5 inline mr-1 -mt-0.5" />
+            <FlaskConical className="w-3.5 h-3.5 inline me-1 -mt-0.5" />
             {tr.demoBadge}
           </span>
-          <button
-            type="button"
-            onClick={handleToggleDemo}
-            className="font-bold underline shrink-0"
-          >
+          <button type="button" onClick={handleToggleDemo} className="font-bold underline shrink-0">
             {tr.exitDemoBtn}
           </button>
         </div>
@@ -945,7 +1125,7 @@ const App: React.FC = () => {
 
       {/* Room List */}
       <div className="flex-1 overflow-y-auto custom-scroll px-2.5 pb-20 md:pb-4 space-y-4">
-        {/* Pinned Main Family Room */}
+        {/* Pinned Main Lobby */}
         <div>
           <button
             type="button"
@@ -953,7 +1133,7 @@ const App: React.FC = () => {
               setActiveRoomId('public');
               setMobileChatOpen(true);
             }}
-            className={`w-full flex items-center gap-3 p-3 rounded-2xl transition text-left ${
+            className={`w-full flex items-center gap-3 p-3 rounded-2xl transition text-start ${
               activeRoomId === 'public' && mobileChatOpen
                 ? 'bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800/60'
                 : 'hover:bg-slate-100 dark:hover:bg-slate-800/60 border border-transparent'
@@ -1004,7 +1184,7 @@ const App: React.FC = () => {
                   setActiveRoomId(g.id);
                   setMobileChatOpen(true);
                 }}
-                className={`w-full flex items-center gap-3 p-2.5 rounded-2xl transition text-left ${
+                className={`w-full flex items-center gap-3 p-2.5 rounded-2xl transition text-start ${
                   activeRoomId === g.id && mobileChatOpen
                     ? 'bg-emerald-50 dark:bg-emerald-950/40'
                     : 'hover:bg-slate-100 dark:hover:bg-slate-800/60'
@@ -1041,7 +1221,7 @@ const App: React.FC = () => {
           {filteredDms.length === 0 ? (
             <div className="mx-2 p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-dashed border-slate-200 dark:border-slate-700 text-center space-y-2.5">
               <p className="text-xs text-slate-600 dark:text-slate-300 font-medium">
-                {tr.joinedCount(otherMembersCount)}
+                {tr.joinedCount(approvedMembers.length)}
               </p>
               <div className="flex flex-col gap-2">
                 <button
@@ -1052,7 +1232,7 @@ const App: React.FC = () => {
                   {inviteToast ? <Check className="w-3.5 h-3.5" /> : <Share2 className="w-3.5 h-3.5" />}
                   {inviteToast ? tr.inviteCopied : tr.inviteFamily}
                 </button>
-                {!session.demoMode && (
+                {!activeSpace.demoMode && (
                   <button
                     type="button"
                     onClick={handleToggleDemo}
@@ -1066,8 +1246,8 @@ const App: React.FC = () => {
             </div>
           ) : (
             filteredDms.map((dm) => {
-              const peerUid = dm.memberIds.find((id) => id !== session.uid);
-              const peer = allMembers.find((m) => m.uid === peerUid);
+              const peerUid = dm.memberIds.find((id) => id !== activeSpace.uid);
+              const peer = approvedMembers.find((m) => m.uid === peerUid);
               if (!peer) return null;
               const unread = getUnreadCount(dm.id);
               return (
@@ -1078,7 +1258,7 @@ const App: React.FC = () => {
                     setActiveRoomId(dm.id);
                     setMobileChatOpen(true);
                   }}
-                  className={`w-full flex items-center gap-3 p-2.5 rounded-2xl transition text-left ${
+                  className={`w-full flex items-center gap-3 p-2.5 rounded-2xl transition text-start ${
                     activeRoomId === dm.id && mobileChatOpen
                       ? 'bg-emerald-50 dark:bg-emerald-950/40'
                       : 'hover:bg-slate-100 dark:hover:bg-slate-800/60'
@@ -1127,24 +1307,41 @@ const App: React.FC = () => {
             {tr.familyMembersTitle}
           </h1>
           <p className="text-xs font-semibold text-emerald-600 dark:text-emerald-400">
-            {tr.joinedCount(allMembers.length)}
+            {activeSpace.spaceName} · {tr.joinedCount(approvedMembers.length)}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={handleInviteFamily}
-          className="px-3.5 py-2 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm transition"
-        >
-          {inviteToast ? <Check className="w-4 h-4" /> : <Share2 className="w-4 h-4" />}
-          {inviteToast ? tr.inviteCopied : tr.inviteFamily}
-        </button>
+        <div className="flex items-center gap-1.5">
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => setShowAdminPanel(true)}
+              className="relative px-3 py-2 rounded-2xl bg-indigo-600 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm"
+            >
+              <Shield className="w-4 h-4" />
+              <span className="hidden sm:inline">{tr.adminControlsTitle}</span>
+              {pendingMembers.length > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full bg-amber-400 text-slate-950 text-[10px] font-black">
+                  {pendingMembers.length}
+                </span>
+              )}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleInviteFamily}
+            className="px-3.5 py-2 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm transition"
+          >
+            {inviteToast ? <Check className="w-4 h-4" /> : <Share2 className="w-4 h-4" />}
+            {inviteToast ? tr.inviteCopied : tr.inviteFamily}
+          </button>
+        </div>
       </div>
 
       {/* Group Video Call Banner */}
       <button
         type="button"
         onClick={() => setShowJitsi(true)}
-        className="w-full p-4 rounded-3xl bg-gradient-to-r from-emerald-600 to-teal-600 text-white shadow-lg shadow-emerald-600/20 flex items-center justify-between gap-3 text-left active:scale-[0.99] transition"
+        className="w-full p-4 rounded-3xl bg-gradient-to-r from-emerald-600 to-teal-600 text-white shadow-lg shadow-emerald-600/20 flex items-center justify-between gap-3 text-start active:scale-[0.99] transition"
       >
         <div>
           <div className="font-extrabold text-base">{tr.familyVideoRoom}</div>
@@ -1155,7 +1352,7 @@ const App: React.FC = () => {
         </div>
       </button>
 
-      {session.demoMode && (
+      {activeSpace.demoMode && (
         <div className="rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 p-3 text-xs text-amber-800 dark:text-amber-200 flex items-start justify-between gap-2">
           <span>{tr.demoBannerText}</span>
           <button type="button" onClick={handleToggleDemo} className="font-bold underline shrink-0">
@@ -1164,7 +1361,7 @@ const App: React.FC = () => {
         </div>
       )}
 
-      {!session.demoMode && allMembers.length < 2 && (
+      {!activeSpace.demoMode && approvedMembers.length < 2 && (
         <button
           type="button"
           onClick={handleToggleDemo}
@@ -1175,9 +1372,8 @@ const App: React.FC = () => {
         </button>
       )}
 
-      {/* Member Cards — tapping any card opens Member Safety & Location Drawer */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-        {allMembers.map((m) => (
+        {approvedMembers.map((m) => (
           <div
             key={m.uid}
             className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200/70 dark:border-slate-800 p-4 shadow-sm hover:border-emerald-400 transition flex flex-col gap-3"
@@ -1185,7 +1381,7 @@ const App: React.FC = () => {
             <button
               type="button"
               onClick={() => setInspectedMember(m)}
-              className="flex items-center gap-3 text-left w-full"
+              className="flex items-center gap-3 text-start w-full"
             >
               <Avatar
                 name={m.name}
@@ -1196,13 +1392,18 @@ const App: React.FC = () => {
                 showStatus
               />
               <div className="flex-1 min-w-0">
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-1.5 flex-wrap">
                   <span className="font-extrabold text-sm text-slate-900 dark:text-white truncate">
                     {m.name}
                   </span>
                   {m.isCurrentUser && (
                     <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300">
                       {tr.you}
+                    </span>
+                  )}
+                  {m.isAdmin && (
+                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-indigo-100 dark:bg-indigo-900/50 text-indigo-700 dark:text-indigo-300">
+                      {tr.adminBadge}
                     </span>
                   )}
                 </div>
@@ -1263,7 +1464,6 @@ const App: React.FC = () => {
 
   return (
     <div className="h-[100dvh] w-full flex flex-col bg-slate-50 dark:bg-slate-950 overflow-hidden">
-      {/* Offline banner */}
       {!isOnline && (
         <div className="shrink-0 bg-amber-500 text-white px-4 py-1.5 text-xs font-bold flex items-center justify-center gap-2 z-30">
           <WifiOff className="w-3.5 h-3.5 shrink-0" />
@@ -1271,13 +1471,17 @@ const App: React.FC = () => {
         </div>
       )}
 
-      {/* Main Content Area */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
         {/* Desktop left icon rail */}
-        <nav className="hidden md:flex flex-col items-center gap-2 w-20 py-4 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 shrink-0">
-          <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-emerald-500 to-teal-600 text-white flex items-center justify-center font-black text-lg shadow-md mb-4">
-            U
-          </div>
+        <nav className="hidden md:flex flex-col items-center gap-2 w-20 py-4 bg-white dark:bg-slate-900 border-e border-slate-200 dark:border-slate-800 shrink-0">
+          <button
+            type="button"
+            onClick={() => setShowSpaceSwitcher(true)}
+            className="w-11 h-11 rounded-2xl bg-gradient-to-br from-emerald-500 to-teal-600 text-white flex items-center justify-center font-black shadow-md mb-4 hover:scale-105 transition"
+            title={tr.switchSpace}
+          >
+            <Layers className="w-5 h-5" />
+          </button>
           {navItems.map((item) => {
             const active = activeTab === item.id;
             return (
@@ -1296,9 +1500,18 @@ const App: React.FC = () => {
               </button>
             );
           })}
+          <div className="mt-auto">
+            <button
+              type="button"
+              onClick={() => setShowLangModal(true)}
+              className="w-11 h-11 rounded-2xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 flex items-center justify-center hover:bg-emerald-50 dark:hover:bg-emerald-950/50 transition"
+              title={tr.changeLanguage}
+            >
+              <Globe className="w-5 h-5" />
+            </button>
+          </div>
         </nav>
 
-        {/* Active tab view */}
         <div className="flex-1 min-w-0 min-h-0 flex">
           {activeTab === 'chats' && (
             <>
@@ -1317,7 +1530,7 @@ const App: React.FC = () => {
                 <ChatView
                   room={activeRoom}
                   messages={activeMessages}
-                  members={allMembers}
+                  members={approvedMembers}
                   currentUser={currentUserMember}
                   lang={lang}
                   darkMode={theme === 'dark'}
@@ -1337,7 +1550,7 @@ const App: React.FC = () => {
           {activeTab === 'map' && (
             <div className="flex-1 h-full pb-16 md:pb-0">
               <FamilyMapTab
-                members={allMembers}
+                members={approvedMembers}
                 lang={lang}
                 locationActive={locationStatus === 'granted'}
                 onSelectMember={(m) => setInspectedMember(m)}
@@ -1352,7 +1565,12 @@ const App: React.FC = () => {
           {activeTab === 'settings' && (
             <div className="flex-1 h-full">
               <SettingsTab
-                session={session}
+                space={activeSpace}
+                lang={lang}
+                theme={theme}
+                spacesCount={savedSpaces.length}
+                isAdmin={isAdmin}
+                pendingCount={pendingMembers.length}
                 locationStatus={locationStatus}
                 refreshingLocation={refreshingLoc}
                 canInstallPwa={Boolean(installPrompt)}
@@ -1361,15 +1579,17 @@ const App: React.FC = () => {
                 onThemeChange={handleThemeChange}
                 onUpdateProfile={handleUpdateProfile}
                 onRefreshLocation={refreshLocationNow}
+                onOpenSwitcher={() => setShowSpaceSwitcher(true)}
+                onOpenAdmin={() => setShowAdminPanel(true)}
                 onToggleDemo={handleToggleDemo}
-                onSignOut={handleSignOut}
+                onLeaveSpace={() => handleLeaveSpace(activeSpace.familyId)}
+                onSignOutAll={handleSignOutAll}
               />
             </div>
           )}
         </div>
       </div>
 
-      {/* Mobile Bottom Tab Bar */}
       {!hideBottomNav && (
         <nav className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur-lg border-t border-slate-200/80 dark:border-slate-800 px-2 pt-1.5 pb-safe flex items-center justify-around">
           {navItems.map((item) => {
@@ -1400,7 +1620,55 @@ const App: React.FC = () => {
         </nav>
       )}
 
-      {/* Member Safety & Location Drawer */}
+      {showLangModal && (
+        <LanguagePickerModal
+          currentLang={lang}
+          onSelect={handleLanguageChange}
+          onClose={() => setShowLangModal(false)}
+        />
+      )}
+
+      {showSpaceSwitcher && (
+        <SpaceSwitcherDrawer
+          lang={lang}
+          spaces={savedSpaces}
+          activeFamilyId={activeSpace.familyId}
+          onSelectSpace={handleSelectSpace}
+          onAddSpace={() => setShowOnboardingModal(true)}
+          onLeaveSpace={handleLeaveSpace}
+          onClose={() => setShowSpaceSwitcher(false)}
+        />
+      )}
+
+      {showAdminPanel && isAdmin && (
+        <AdminControlsPanel
+          space={activeSpace}
+          lang={lang}
+          requireApproval={Boolean(spaceMeta?.requireApproval ?? activeSpace.requireApproval)}
+          pendingMembers={pendingMembers}
+          approvedMembers={approvedMembers}
+          onToggleApproval={async (next) => {
+            if (!aesKey) return;
+            await upsertSpaceMeta({
+              familyId: activeSpace.familyId,
+              key: aesKey,
+              requireApproval: next,
+            });
+            updateActiveSpaceRecord({ requireApproval: next });
+          }}
+          onApprove={async (uid) => {
+            await setMemberStatus(activeSpace.familyId, uid, 'approved');
+          }}
+          onReject={async (uid) => {
+            await setMemberStatus(activeSpace.familyId, uid, 'rejected');
+          }}
+          onRemoveMember={async (uid) => {
+            await removeMemberFromSpace(activeSpace.familyId, uid);
+          }}
+          onClose={() => setShowAdminPanel(false)}
+        />
+      )}
+
       {inspectedMember && (
         <MemberLocationDrawer
           member={inspectedMember}
@@ -1414,33 +1682,30 @@ const App: React.FC = () => {
         />
       )}
 
-      {/* Create Sub-Group Modal */}
       {showCreateGroup && (
         <CreateGroupModal
           lang={lang}
-          members={allMembers}
-          currentUid={session.uid}
+          members={approvedMembers}
+          currentUid={activeSpace.uid}
           onClose={() => setShowCreateGroup(false)}
           onCreate={handleCreateGroup}
         />
       )}
 
-      {/* Group Video Call Room (Jitsi Meet) */}
       {showJitsi && (
         <JitsiModal
           lang={lang}
-          roomId={session.jitsiRoomId}
-          displayName={session.name}
+          roomId={activeSpace.jitsiRoomId}
+          displayName={activeSpace.name}
           onClose={() => setShowJitsi(false)}
         />
       )}
 
-      {/* Incoming 1-on-1 Call Popup */}
       {incomingCall && !activeCall && (
         <CallOverlay
           mode="incoming"
           call={incomingCall}
-          currentUid={session.uid}
+          currentUid={activeSpace.uid}
           lang={lang}
           localStream={null}
           remoteStream={null}
@@ -1457,12 +1722,11 @@ const App: React.FC = () => {
         />
       )}
 
-      {/* Active 1-on-1 WebRTC Call Screen */}
       {activeCall && (
         <CallOverlay
           mode="active"
           call={activeCall}
-          currentUid={session.uid}
+          currentUid={activeSpace.uid}
           lang={lang}
           localStream={localStream}
           remoteStream={remoteStream}

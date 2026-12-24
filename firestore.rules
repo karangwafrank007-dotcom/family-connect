@@ -1,15 +1,15 @@
 rules_version = '2';
 
-// Umuryango Connect — Firestore Security Rules
-// Paste this into Firebase Console -> Firestore Database -> Rules -> Publish.
+// Umuryango Connect (Multi-Space Community Platform) — Firestore Security Rules
+// Paste into Firebase Console -> Firestore Database -> Rules -> Publish.
 //
 // IMPORTANT:
 // 1. In Firebase Console -> Authentication -> Sign-in method, enable "Anonymous".
-// 2. All chat messages, reply previews, voice notes, member names, and GPS coordinates
-//    are encrypted client-side with AES-256-GCM derived from your Family Secret Code
-//    before being written here.
-// 3. The family root document ID is a SHA-256 hash derived from your secret code
-//    (fam_<24 hex chars>), so nobody can enumerate or list families.
+// 2. All chat messages, reply previews, voice notes, member names, Space names,
+//    and GPS coordinates are encrypted client-side with AES-256-GCM derived from
+//    SpaceName + SpacePassword before being saved here.
+// 3. Each Space root document ID is a SHA-256 hash (fam_<24 hex chars>), so
+//    Spaces are completely isolated and cannot be listed or enumerated.
 
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -34,7 +34,7 @@ service cloud.firestore {
         && val.ct is string;
     }
 
-    // Disallow listing families; only allow direct access to the hashed familyId
+    // Disallow listing Spaces; only allow direct access to the hashed Space ID
     match /families/{familyId} {
       allow get: if isSignedIn() && isValidFamilyId(familyId);
       allow list: if false;
@@ -43,17 +43,17 @@ service cloud.firestore {
         && request.resource.data.updatedAt is number
         && isEncryptedBlob(request.resource.data.sentinelEnc);
 
-      // Family members & encrypted GPS safety locations
+      // Space members, encrypted GPS locations, and join-approval statuses
       match /members/{memberId} {
         allow read: if isSignedIn() && isValidFamilyId(familyId);
         allow create, update: if isSignedIn()
           && isValidFamilyId(familyId)
           && (!('nameEnc' in request.resource.data) || isEncryptedBlob(request.resource.data.nameEnc))
           && (!('locationEnc' in request.resource.data) || request.resource.data.locationEnc == null || isEncryptedBlob(request.resource.data.locationEnc));
-        allow delete: if false;
+        allow delete: if isSignedIn() && isValidFamilyId(familyId);
       }
 
-      // Chat rooms (public, 1-on-1 DMs, custom sub-groups)
+      // Chat rooms (public Space lobby, 1-on-1 DMs, custom sub-groups)
       match /rooms/{roomId} {
         allow read: if isSignedIn() && isValidFamilyId(familyId);
         allow create, update: if isSignedIn()

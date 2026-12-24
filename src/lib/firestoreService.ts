@@ -1,9 +1,11 @@
 import {
   collection,
   doc,
+  getDoc,
   setDoc,
   addDoc,
   updateDoc,
+  deleteDoc,
   onSnapshot,
   query,
   orderBy,
@@ -20,8 +22,10 @@ import {
   FirestoreMessageDoc,
   LocationData,
   MemberProfile,
+  MemberStatus,
   Message,
   ReplyPreview,
+  SpaceMeta,
 } from '../types';
 
 export function buildDmRoomId(uidA: string, uidB: string): string {
@@ -40,24 +44,117 @@ interface DecryptedGroupMeta {
   name: string;
 }
 
+interface DecryptedSpaceName {
+  name: string;
+}
+
 /**
- * Ensures the family root document exists with an encrypted sentinel.
+ * Creates or updates the isolated Space root document with encrypted Space name,
+ * admin UID, approval toggle, and encrypted sentinel.
  */
-export async function touchFamilyRoot(familyId: string, key: CryptoKey): Promise<void> {
+export async function upsertSpaceMeta(params: {
+  familyId: string;
+  key: CryptoKey;
+  spaceName?: string;
+  adminUid?: string;
+  requireApproval?: boolean;
+  isNew?: boolean;
+}): Promise<void> {
+  const ref = doc(db, 'families', params.familyId);
+  const sentinelEnc = await encryptJson({ ok: true, app: 'umuryango-connect', v: 2 }, params.key);
+  const payload: Record<string, unknown> = {
+    updatedAt: Date.now(),
+    sentinelEnc,
+  };
+  if (params.isNew) payload.createdAt = Date.now();
+  if (params.spaceName) {
+    payload.spaceNameEnc = await encryptJson<DecryptedSpaceName>({ name: params.spaceName }, params.key);
+  }
+  if (params.adminUid) payload.adminUid = params.adminUid;
+  if (typeof params.requireApproval === 'boolean') {
+    payload.requireApproval = params.requireApproval;
+  }
+  await setDoc(ref, payload, { merge: true });
+}
+
+export async function getSpaceMeta(familyId: string, key: CryptoKey): Promise<SpaceMeta | null> {
+  try {
+    const ref = doc(db, 'families', familyId);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return null;
+    const data = snap.data() as {
+      spaceNameEnc?: EncryptedBlob;
+      adminUid?: string;
+      requireApproval?: boolean;
+      createdAt?: number;
+      updatedAt?: number;
+    };
+    let spaceName: string | undefined;
+    if (isEncryptedBlob(data.spaceNameEnc)) {
+      const dec = await decryptJson<DecryptedSpaceName>(data.spaceNameEnc, key);
+      spaceName = dec?.name;
+    }
+    return {
+      familyId,
+      spaceName,
+      adminUid: data.adminUid,
+      requireApproval: Boolean(data.requireApproval),
+      createdAt: data.createdAt,
+      updatedAt: data.updatedAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function subscribeSpaceMeta(
+  familyId: string,
+  key: CryptoKey,
+  onMeta: (meta: SpaceMeta | null) => void
+): () => void {
   const ref = doc(db, 'families', familyId);
-  const sentinelEnc = await encryptJson({ ok: true, app: 'umuryango-connect' }, key);
-  await setDoc(
+  return onSnapshot(
     ref,
-    {
-      updatedAt: Date.now(),
-      sentinelEnc,
+    async (snap) => {
+      if (!snap.exists()) {
+        onMeta(null);
+        return;
+      }
+      const data = snap.data() as {
+        spaceNameEnc?: EncryptedBlob;
+        adminUid?: string;
+        requireApproval?: boolean;
+        createdAt?: number;
+        updatedAt?: number;
+      };
+      let spaceName: string | undefined;
+      if (isEncryptedBlob(data.spaceNameEnc)) {
+        const dec = await decryptJson<DecryptedSpaceName>(data.spaceNameEnc, key);
+        spaceName = dec?.name;
+      }
+      onMeta({
+        familyId,
+        spaceName,
+        adminUid: data.adminUid,
+        requireApproval: Boolean(data.requireApproval),
+        createdAt: data.createdAt,
+        updatedAt: data.updatedAt,
+      });
     },
-    { merge: true }
+    () => {}
   );
 }
 
 /**
- * Saves/updates the current member's profile with AES-256 encrypted name, role label, and optional location.
+ * Backwards-compatible helper.
+ */
+export async function touchFamilyRoot(familyId: string, key: CryptoKey): Promise<void> {
+  await upsertSpaceMeta({ familyId, key });
+}
+
+/**
+ * Saves/updates the current member's profile with AES-256 encrypted name, role label,
+ * approval status, admin flag, and optional location.
  */
 export async function upsertMemberProfile(params: {
   familyId: string;
@@ -70,6 +167,8 @@ export async function upsertMemberProfile(params: {
   online: boolean;
   locationStatus?: 'granted' | 'denied' | 'pending';
   location?: LocationData | null;
+  status?: MemberStatus;
+  isAdmin?: boolean;
 }): Promise<void> {
   const ref = doc(db, 'families', params.familyId, 'members', params.uid);
   const nameEnc = await encryptJson({ name: params.name }, params.key);
@@ -87,15 +186,32 @@ export async function upsertMemberProfile(params: {
     lastActiveAt: Date.now(),
   };
 
-  if (params.locationStatus) {
-    data.locationStatus = params.locationStatus;
-  }
+  if (params.locationStatus) data.locationStatus = params.locationStatus;
+  if (params.status) data.status = params.status;
+  if (typeof params.isAdmin === 'boolean') data.isAdmin = params.isAdmin;
   if (params.location) {
     data.locationEnc = await encryptJson(params.location, params.key);
     data.locationUpdatedAt = params.location.updatedAt;
   }
 
   await setDoc(ref, data, { merge: true });
+}
+
+export async function setMemberStatus(
+  familyId: string,
+  memberUid: string,
+  status: MemberStatus
+): Promise<void> {
+  const ref = doc(db, 'families', familyId, 'members', memberUid);
+  await setDoc(ref, { uid: memberUid, status }, { merge: true });
+}
+
+export async function removeMemberFromSpace(familyId: string, memberUid: string): Promise<void> {
+  const ref = doc(db, 'families', familyId, 'members', memberUid);
+  // First mark removed so any active client immediately exits its Space cleanly,
+  // and attempt hard delete if updated firestore.rules permits it.
+  await setDoc(ref, { uid: memberUid, status: 'removed', online: false }, { merge: true }).catch(() => {});
+  await deleteDoc(ref).catch(() => {});
 }
 
 export async function updateMemberLocation(
@@ -152,7 +268,7 @@ export function subscribeMembers(
           const data = d.data() as Partial<FirestoreMemberDoc>;
           if (!data.uid) return null;
 
-          let name = 'Family Member';
+          let name = 'Member';
           if (isEncryptedBlob(data.nameEnc)) {
             const dec = await decryptJson<{ name: string }>(data.nameEnc, key);
             if (dec?.name) name = dec.name;
@@ -173,8 +289,8 @@ export function subscribeMembers(
           }
 
           const lastActiveAt = data.lastActiveAt || 0;
-          // Treat as offline if stale > 3 minutes even if tab closed abruptly
-          const effectivelyOnline = Boolean(data.online) && Date.now() - lastActiveAt < 3 * 60 * 1000;
+          const effectivelyOnline =
+            Boolean(data.online) && Date.now() - lastActiveAt < 3 * 60 * 1000;
 
           return {
             uid: data.uid,
@@ -186,6 +302,8 @@ export function subscribeMembers(
             lastActiveAt,
             location,
             locationStatus: data.locationStatus,
+            status: data.status || 'approved',
+            isAdmin: Boolean(data.isAdmin),
             isCurrentUser: data.uid === currentUid,
           };
         })
@@ -368,7 +486,6 @@ export async function sendEncryptedMessage(params: {
     createdAt,
   });
 
-  // Update room preview metadata (encrypted)
   const roomRef = doc(db, 'families', params.familyId, 'rooms', params.roomId);
   const previewText = params.type === 'voice' ? '🎤 Voice note' : params.text.slice(0, 80);
   const lastMessageEnc = await encryptJson({ text: previewText }, params.key);

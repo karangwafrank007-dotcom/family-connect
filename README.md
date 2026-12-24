@@ -1,42 +1,43 @@
-# Umuryango Connect (Family Connect)
+# Umuryango Connect — Global Multi-Space Community Platform
 
-A modern, sleek, bilingual (**Kinyarwanda & English**), offline-first, end-to-end encrypted (**AES-256-GCM**) family community Progressive Web App built for 8 family members across Rwanda (Gasabo, Nyarugenge, Kanombe, Ruhango) and Texas.
+A modern, offline-first, end-to-end encrypted (**AES-256-GCM**) community & family Progressive Web App (PWA) and Android APK built with React, TypeScript, Vite, Tailwind CSS, Leaflet, WebRTC, Jitsi Meet, Capacitor, and Firebase.
 
 ## Features
-- **Bilingual Onboarding & Dynamic Translation**: Instant switching between **Kinyarwanda** and **English** across every menu, button, chat header, incoming call popup (`Itaba / Accept`, `Anga / Decline`), safety drawer, and offline banner.
-- **Family Secret Code + AES-256-GCM Encryption**: Client-side encryption via Web Crypto API (`PBKDF2-SHA256` → 256-bit `AES-GCM`). All messages, reply previews, voice notes, names, and GPS coordinates are encrypted before hitting Firestore.
-- **Automatic Safety Location & Profile-Bar Inspection**:
-  - Onboarding requests `navigator.geolocation` right away so safety sharing is active from day one.
-  - Silent foreground updates (`getCurrentPosition` + `watchPosition`, throttled >50m or >5 min) with OpenStreetMap Nominatim reverse geocoding and offline fallback.
-  - Tap **any profile bar** (1-on-1 chat header, group sender avatar, or Family tab) to open the **Member Safety & Profile Drawer** with an interactive Leaflet + OpenStreetMap mini-map, exact last-seen timestamp, and one-tap **Open in Google Maps / Fungura muri Maps**.
-  - **Family Map / Ikarita y'Umuryango** tab shows all 8 pins at once with quick jumps for **Rwanda** and **Texas**.
-- **Modern Family Chat**: Pinned `Umuryango Wose` / Family Public room, private 1-on-1 DMs, custom sub-groups (`Kora Itsinda`), Dark/Light mode, emoji reactions, reply-to-message, short voice notes, unread counters, and offline pending indicators.
-- **Voice & Video Calls**:
-  - 1-on-1 WebRTC Voice & Video calls via Firestore signaling (ringtone, Accept/Decline, mute mic, speaker toggle, camera off, front/back camera flip).
-  - 8-person **Inama y'Umuryango / Family Video Room** powered by an embedded private Jitsi Meet room ID derived from your Family Secret Code.
-- **Offline-First**: Firebase Firestore `persistentLocalCache` (IndexedDB, multi-tab) + Service Worker (`public/sw.js`).
-- **Cross-Platform**: iPhone Safari PWA (`manifest.json` + Apple touch icon), Android Chrome PWA, plus Capacitor Android + GitHub Actions APK build workflow.
+- **6 Languages with Arabic RTL**:
+  1. **Kinyarwanda** (`rw`)
+  2. **English** (`en`)
+  3. **Français** (`fr`)
+  4. **Kiswahili** (`sw`)
+  5. **Español** (`es`)
+  6. **العربية** (`ar` — full RTL layout)
+  - Language Selection is the first screen on launch and always accessible from the globe icon in the header or Settings.
+- **Multi-Space Lobby (Create or Join Any Private Space)**:
+  - **Create a Space**: Set a Space Name (e.g., `Umuryango wa Karan`), Space Password, choose whether **Admin Approval** is required for new joiners, and set up your Name & Avatar.
+  - **Join a Space**: Enter the Space Name + Password, or open a **1-Click Magic Invite Link** (`?space=...&pass=...`) that auto-fills both. If Admin Approval is enabled, joiners see a live **Waiting for Admin Approval** screen until approved.
+  - **Space Switcher Drawer**: Belong to multiple Spaces saved locally and switch between them anytime with one tap.
+- **Per-Space Isolation, Encryption & Admin Controls**:
+  - Each Space derives a unique isolated Firestore ID (`fam_<24 hex chars>`) and 256-bit **AES-GCM** key from `SpaceName + SpacePassword`.
+  - **Admin Controls Panel** lets creators copy/share the Magic Invite Link, toggle Admin Approval, approve/reject pending requests, and remove members.
+- **Modern Chat, Calls & Safety Map**:
+  - Main Lobby, private 1-on-1 DMs, custom sub-groups, emoji reactions, reply-to-message, encrypted voice notes, Dark/Light mode, offline-first IndexedDB persistence.
+  - 1-on-1 WebRTC voice & video calls via Firestore signaling + private Jitsi Meet group video room per Space.
+  - Silent foreground GPS safety updates + interactive Leaflet/OpenStreetMap mini-map on every member's profile drawer + full Space Safety Map tab.
+- **Cross-Platform (Android APK + PWA)**:
+  - Relative `base: './'` in `vite.config.ts` and `./` paths across `index.html`, `manifest.json`, and `sw.js` so Capacitor Android WebView, GitHub Pages, Netlify, and Vercel load cleanly with zero white screens.
+  - Service Worker is skipped inside native Capacitor WebView to avoid stale asset caching issues.
 
-## 1. Firebase Console Setup (2 minutes)
-1. Open your Firebase project (`family-connect-cfada`).
-2. Go to **Authentication → Sign-in method** and enable **Anonymous**.
-3. Go to **Firestore Database → Rules**, paste the contents of [`firestore.rules`](./firestore.rules), and click **Publish**.
+## Firebase Setup
+1. In **Firebase Console → Authentication → Sign-in method**, enable **Anonymous**.
+2. In **Firebase Console → Firestore Database → Rules**, paste [`firestore.rules`](./firestore.rules) and click **Publish**. *(Updated to permit member removal by Space admins.)*
 
-## 2. Local Development
+## Local Development & Android Sync
 ```bash
 npm install
-node scripts/generate-icons.mjs
-npm run dev
-```
-
-## 3. Build for Production (PWA)
-```bash
 npm run build
-npm run preview
+npx cap add android   # first time only
+npx cap sync android
 ```
-Host `dist/` on Firebase Hosting, Vercel, or Netlify (HTTPS is required for GPS, mic, camera, and PWA install).
 
-## 4. Install on Phones
-- **iPhone (Safari)**: Open the HTTPS link → tap **Share** → **Add to Home Screen**.
-- **Android (Chrome)**: Open the HTTPS link → tap **Install App** (or menu `⋮` → **Install app**).
-- **Android APK via GitHub Actions**: Push this repository to GitHub, open the **Actions** tab, run **Build Android APK**, and download the `umuryango-connect-debug-apk` artifact.
+## Automated Builds (GitHub Actions)
+- **GitHub Pages**: Push to `main` triggers `.github/workflows/deploy-pages.yml`.
+- **Android APK**: Push to `main` triggers `.github/workflows/build-apk.yml` and uploads the `umuryango-connect-debug-apk` artifact.

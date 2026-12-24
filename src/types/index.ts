@@ -1,9 +1,10 @@
-export type Language = 'rw' | 'en';
+export type Language = 'rw' | 'en' | 'fr' | 'sw' | 'es' | 'ar';
 export type ThemeMode = 'light' | 'dark';
 export type AppTab = 'chats' | 'map' | 'family' | 'settings';
 export type ChatType = 'public' | 'dm' | 'group';
 export type CallType = 'voice' | 'video';
 export type CallStatus = 'ringing' | 'accepted' | 'declined' | 'ended' | 'missed';
+export type MemberStatus = 'approved' | 'pending' | 'rejected' | 'removed';
 
 export interface EncryptedBlob {
   v: 1;
@@ -29,6 +30,8 @@ export interface MemberProfile {
   lastActiveAt: number;
   location: LocationData | null;
   locationStatus?: 'granted' | 'denied' | 'pending';
+  status?: MemberStatus;
+  isAdmin?: boolean;
   isCurrentUser?: boolean;
   isDemo?: boolean;
 }
@@ -44,6 +47,17 @@ export interface FirestoreMemberDoc {
   locationEnc?: EncryptedBlob | null;
   locationUpdatedAt?: number | null;
   locationStatus?: 'granted' | 'denied' | 'pending';
+  status?: MemberStatus;
+  isAdmin?: boolean;
+}
+
+export interface SpaceMeta {
+  familyId: string;
+  spaceName?: string;
+  adminUid?: string;
+  requireApproval: boolean;
+  createdAt?: number;
+  updatedAt?: number;
 }
 
 export interface ChatRoom {
@@ -112,19 +126,27 @@ export interface CallSession {
   answer?: RTCSessionDescriptionInit;
 }
 
-export interface LocalSession {
-  familyCode: string;
+export interface SavedSpace {
   familyId: string;
+  spaceName: string;
+  spacePassword: string;
   jitsiRoomId: string;
   uid: string;
   name: string;
   avatarColor: string;
   avatarEmoji?: string;
   roleLabel: string;
+  isCreator: boolean;
+  requireApproval: boolean;
+  approvalStatus: MemberStatus;
+  demoMode: boolean;
+  joinedAt: number;
+}
+
+export interface LocalSession extends SavedSpace {
   language: Language;
   theme: ThemeMode;
   locationPermissionAsked: boolean;
-  demoMode: boolean;
 }
 
 export interface FamilyHubPreset {

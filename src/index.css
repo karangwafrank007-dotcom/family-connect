@@ -93,3 +93,13 @@
   background-image: radial-gradient(rgba(52, 211, 153, 0.06) 1px, transparent 1px);
   background-size: 20px 20px;
 }
+
+/* Clean RTL support for Arabic */
+html[dir='rtl'] body {
+  direction: rtl;
+  text-align: right;
+}
+
+html[dir='rtl'] .leaflet-container {
+  direction: ltr;
+}
